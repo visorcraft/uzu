@@ -395,6 +395,10 @@ impl<B: Backend> Attention<B> {
         self.head_dim
     }
 
+    pub(crate) fn data_type(&self) -> DataType {
+        self.data_type
+    }
+
     pub(crate) fn num_kv_heads(&self) -> Option<u32> {
         self.num_kv_heads
     }

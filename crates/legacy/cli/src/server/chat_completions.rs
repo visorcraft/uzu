@@ -30,7 +30,7 @@ use uzu::{
 };
 use uzu_engine::mongrelkv::{
     MongrelKVConfig, MongrelKVError, MongrelKVRequest, VerifiedMongrelKVPage, load_and_verify_page, parse_rope_style,
-    standard_prefix_cache_salt, verify_page_bytes,
+    standard_prefix_cache_salt, verify_cached_page,
 };
 
 use crate::{
@@ -531,7 +531,7 @@ pub(crate) fn parse_and_verify_mongrel_kv_with_store(
             rope_dim: parsed.rope_dim,
             rope_style,
         };
-        return verify_page_bytes(&cached.blob, None, None, &request, config).map(Arc::new).map_err(map_mk_error);
+        return verify_cached_page(&cached.verified, cached.crc32, &request, config).map_err(map_mk_error);
     }
     let request = MongrelKVRequest {
         page_path: PathBuf::from(parsed.page_path.unwrap_or_default()),

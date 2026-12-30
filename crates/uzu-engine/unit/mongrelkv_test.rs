@@ -3,6 +3,7 @@ use std::{
     collections::BTreeMap,
     fs,
     path::{Path, PathBuf},
+    sync::Arc,
 };
 
 use futures::executor::block_on;
@@ -48,10 +49,11 @@ use crate::{
         transformer::Transformer,
     },
     mongrelkv::{
-        MongrelKVConfig, MongrelKVError, MongrelKVRequest, SwaUnpopulatedPolicy, VerifiedMongrelKVPage,
-        VerifiedMongrelKVPayload, decode_hex_bytes, hydrate_verified_into_transformer, load_and_verify_page,
-        pack_kv_for_prepare_kernel, parse_rope_style, rebase_keys_with_inv_freqs, standard_prefix_cache_salt,
-        transpose_mhsp_conv_state, validate_verified_against_transformer, verify_loaded_bytes,
+        LayerRopePlan, MongrelKVConfig, MongrelKVError, MongrelKVRequest, SwaUnpopulatedPolicy, VerifiedMongrelKVPage,
+        VerifiedMongrelKVPayload, decode_hex_bytes, fused_dequant_pack_hybrid_kv, fused_dequant_pack_mkkv_layer,
+        hydrate_verified_into_transformer, load_and_verify_page, pack_kv_for_prepare_kernel, parse_rope_style,
+        rebase_keys_with_inv_freqs, standard_prefix_cache_salt, transpose_mhsp_conv_state,
+        validate_verified_against_transformer, verify_cached_page, verify_loaded_bytes, verify_page_bytes_for_cache,
     },
     safetensors::ParameterLoader,
     tests::helpers::{buffer_prefix_to_vec, buffer_to_vec, create_buffer, create_buffer_with_data},
@@ -989,7 +991,7 @@ fn test_transformer_e2e_mkkv_sparse_swa_hydration_and_atomicity() {
         rope_style: RopeStyle::NeoX,
         swa_unpopulated_policy: SwaUnpopulatedPolicy::Reject,
         manifest: None,
-        payload: VerifiedMongrelKVPayload::Mkkv(page.clone()),
+        payload: VerifiedMongrelKVPayload::Mkkv(Arc::new(page.clone())),
     };
     let err = block_on(hydrate_verified_into_transformer(
         &transformer,
@@ -1980,7 +1982,7 @@ fn test_captured_token_origin_rebase_and_swa_global_base_guard() {
         rope_style: RopeStyle::NeoX,
         swa_unpopulated_policy: SwaUnpopulatedPolicy::CompactSkip,
         manifest: None,
-        payload: VerifiedMongrelKVPayload::Mkkv(global_only_page),
+        payload: VerifiedMongrelKVPayload::Mkkv(Arc::new(global_only_page)),
     };
     let report = block_on(hydrate_verified_into_transformer(
         &transformer,
@@ -2037,7 +2039,7 @@ fn test_captured_token_origin_rebase_and_swa_global_base_guard() {
         rope_style: RopeStyle::NeoX,
         swa_unpopulated_policy: SwaUnpopulatedPolicy::CompactSkip,
         manifest: None,
-        payload: VerifiedMongrelKVPayload::Mkkv(both_layers_page),
+        payload: VerifiedMongrelKVPayload::Mkkv(Arc::new(both_layers_page)),
     };
     let err = block_on(hydrate_verified_into_transformer(
         &transformer,
@@ -2139,7 +2141,7 @@ fn test_mongrelkv_round2_regressions_large_pages_swa_expiry_and_rope_guards() {
         rope_style: RopeStyle::NeoX,
         swa_unpopulated_policy: SwaUnpopulatedPolicy::CompactSkip,
         manifest: None,
-        payload: VerifiedMongrelKVPayload::Mkkv(both_layers_page),
+        payload: VerifiedMongrelKVPayload::Mkkv(Arc::new(both_layers_page)),
     };
     let err = validate_verified_against_transformer(&transformer, false, Some(128), &swa_no_rope_base).unwrap_err();
     assert!(matches!(err, MongrelKVError::Validation(_)), "read-only preflight must reject local delta_pos: {err:?}");
@@ -2189,7 +2191,7 @@ fn test_mongrelkv_round2_regressions_large_pages_swa_expiry_and_rope_guards() {
         rope_style: RopeStyle::NeoX,
         swa_unpopulated_policy: SwaUnpopulatedPolicy::CompactSkip,
         manifest: None,
-        payload: VerifiedMongrelKVPayload::Mkkv(wrong_global_flag),
+        payload: VerifiedMongrelKVPayload::Mkkv(Arc::new(wrong_global_flag)),
     };
     assert!(matches!(
         validate_verified_against_transformer(&transformer, false, Some(128), &wrong_global_verified),
@@ -2266,7 +2268,7 @@ fn test_mongrelkv_round2_regressions_large_pages_swa_expiry_and_rope_guards() {
         rope_style: RopeStyle::NeoX,
         swa_unpopulated_policy: SwaUnpopulatedPolicy::CompactSkip,
         manifest: None,
-        payload: VerifiedMongrelKVPayload::Mkkv(yarn_page),
+        payload: VerifiedMongrelKVPayload::Mkkv(Arc::new(yarn_page)),
     };
     assert!(matches!(
         validate_verified_against_transformer(&yarn_transformer, false, Some(128), &yarn_verified),
@@ -2314,7 +2316,7 @@ fn test_mongrelkv_round2_regressions_large_pages_swa_expiry_and_rope_guards() {
         rope_style: RopeStyle::NeoX,
         swa_unpopulated_policy: SwaUnpopulatedPolicy::CompactSkip,
         manifest: None,
-        payload: VerifiedMongrelKVPayload::Mkkv(short_page),
+        payload: VerifiedMongrelKVPayload::Mkkv(Arc::new(short_page)),
     };
     let err = block_on(hydrate_verified_into_transformer(
         &transformer,
@@ -2363,7 +2365,7 @@ fn test_mongrelkv_round2_regressions_large_pages_swa_expiry_and_rope_guards() {
         rope_style: RopeStyle::NeoX,
         swa_unpopulated_policy: SwaUnpopulatedPolicy::CompactSkip,
         manifest: None,
-        payload: VerifiedMongrelKVPayload::Mkkv(long_page),
+        payload: VerifiedMongrelKVPayload::Mkkv(Arc::new(long_page)),
     };
     let report = block_on(hydrate_verified_into_transformer(
         &transformer,
@@ -2473,7 +2475,7 @@ fn test_mongrelkv_round2_regressions_large_pages_swa_expiry_and_rope_guards() {
         rope_style: RopeStyle::NeoX,
         swa_unpopulated_policy: SwaUnpopulatedPolicy::CompactSkip,
         manifest: None,
-        payload: VerifiedMongrelKVPayload::Mkkv(big_page),
+        payload: VerifiedMongrelKVPayload::Mkkv(Arc::new(big_page)),
     };
     let big_report = block_on(hydrate_verified_into_transformer(
         &big_transformer,
@@ -2687,4 +2689,263 @@ fn test_mongrelkv_round2_regressions_large_pages_swa_expiry_and_rope_guards() {
         .expect("manifest with valid_to_ts == 0 remains unbounded");
     verify_loaded_bytes(&nul_blob, None, None, &base_req, &nul_cfg, &PageSecurityPolicy::default())
         .expect("manifest-less page still passes when require_manifest == false");
+}
+
+#[uzu_test]
+fn test_fused_parallel_dequant_pack_bit_exact_parity_bf16_and_f32() {
+    // Exercise token counts >= 32 (parallel rayon path) and < 32 (inline path),
+    // across all MKKV quants (BF16, INT8_G32, INT4_G32, mixed v2), delta_pos == 0 and != 0,
+    // and both BF16 and F32 target AttentionPrepareKernel dtypes.
+    let head_dim = BOLT_GLOBAL_HEAD_DIM;
+    let n_kv_heads = BOLT_KV_HEADS;
+
+    for n_tokens in [4u32, 48u32] {
+        for (label, quants, mixed_v2) in [
+            ("v1_bf16", vec![KvQuantKind::Bf16; 4], false),
+            ("v1_int8", vec![KvQuantKind::Int8Group32; 4], false),
+            ("v1_int4", vec![KvQuantKind::Int4Group32; 4], false),
+            (
+                "v2_mixed",
+                vec![KvQuantKind::Bf16, KvQuantKind::Int8Group32, KvQuantKind::Int4Group32, KvQuantKind::Int8Group32],
+                true,
+            ),
+        ] {
+            let (blob, _) =
+                make_mkkv_v1_or_v2_blob(n_tokens, n_kv_heads, head_dim, &[5, 11, 17, 23], &quants, mixed_v2);
+            let page = mongrelkv::decode_mkkv_with_options(&blob, false).unwrap();
+
+            for (rope_label, delta_pos, style) in [
+                ("no_rope", 0i128, RopeStyle::Gemma4Proportional),
+                ("prop_pos64", 64i128, RopeStyle::Gemma4Proportional),
+                ("neox_neg19", -19i128, RopeStyle::NeoX),
+                ("norm_pos11", 11i128, RopeStyle::Norm),
+            ] {
+                let table_opt = (delta_pos != 0).then(|| {
+                    PartialRopeDeltaTable::new_with_options(
+                        delta_pos,
+                        usize::from(head_dim),
+                        usize::from(head_dim) / 2,
+                        1_000_000.0,
+                        style,
+                        1.0,
+                        None,
+                    )
+                    .unwrap()
+                });
+                let plan_opt = table_opt.as_ref().map(|t| LayerRopePlan::Table(t.clone()));
+
+                for layer in &page.layers {
+                    let (mut k_ref, v_ref) =
+                        dequantize_mkkv_layer_to_f32(layer, page.quant, n_tokens, n_kv_heads).unwrap();
+                    if let Some(ref table) = table_opt {
+                        table.apply_batch_in_place(&mut k_ref).unwrap();
+                    }
+                    let packed_ref_f32 = pack_kv_for_prepare_kernel(
+                        &k_ref,
+                        &v_ref,
+                        n_tokens as usize,
+                        usize::from(n_kv_heads),
+                        usize::from(head_dim),
+                    )
+                    .unwrap();
+                    let packed_ref_bf16: Vec<bf16> = packed_ref_f32.iter().map(|&x| bf16::from_f32(x)).collect();
+
+                    let fused_f32 = fused_dequant_pack_mkkv_layer::<f32>(
+                        layer,
+                        page.quant,
+                        n_tokens as usize,
+                        usize::from(n_kv_heads),
+                        plan_opt.as_ref(),
+                    )
+                    .unwrap();
+                    let fused_bf16 = fused_dequant_pack_mkkv_layer::<bf16>(
+                        layer,
+                        page.quant,
+                        n_tokens as usize,
+                        usize::from(n_kv_heads),
+                        plan_opt.as_ref(),
+                    )
+                    .unwrap();
+
+                    assert_eq!(fused_f32, packed_ref_f32, "{label}/{rope_label}/T={n_tokens}: F32 mismatch");
+                    assert_eq!(fused_bf16, packed_ref_bf16, "{label}/{rope_label}/T={n_tokens}: BF16 mismatch");
+                }
+            }
+        }
+    }
+
+    // Hybrid MHSP KV (F16 and Q8_0) bit-exact parity for both BF16 and F32 target packing
+    let n_tokens = 40u32;
+    let elems = (n_tokens as usize) * usize::from(n_kv_heads) * usize::from(head_dim);
+    let k_raw = det_vec(elems, 7701, 1.5);
+    let v_raw = det_vec(elems, 7702, 1.5);
+    for (label, is_q8_0, k_bytes, v_bytes) in [
+        (
+            "hybrid_f16",
+            false,
+            quantize_f32_to_f16_bytes(&k_raw, "k").unwrap(),
+            quantize_f32_to_f16_bytes(&v_raw, "v").unwrap(),
+        ),
+        (
+            "hybrid_q8_0",
+            true,
+            quantize_f32_to_q8_0_bytes(&k_raw, "k").unwrap(),
+            quantize_f32_to_q8_0_bytes(&v_raw, "v").unwrap(),
+        ),
+    ] {
+        let k_ref =
+            dequantize_hybrid_kv_to_f32(&k_bytes, is_q8_0, n_tokens, u32::from(n_kv_heads), u32::from(head_dim), "k")
+                .unwrap();
+        let v_ref =
+            dequantize_hybrid_kv_to_f32(&v_bytes, is_q8_0, n_tokens, u32::from(n_kv_heads), u32::from(head_dim), "v")
+                .unwrap();
+        let packed_ref_f32 = pack_kv_for_prepare_kernel(
+            &k_ref,
+            &v_ref,
+            n_tokens as usize,
+            usize::from(n_kv_heads),
+            usize::from(head_dim),
+        )
+        .unwrap();
+        let packed_ref_bf16: Vec<bf16> = packed_ref_f32.iter().map(|&x| bf16::from_f32(x)).collect();
+
+        let fused_f32 = fused_dequant_pack_hybrid_kv::<f32>(
+            &k_bytes,
+            &v_bytes,
+            is_q8_0,
+            n_tokens,
+            u32::from(n_kv_heads),
+            u32::from(head_dim),
+        )
+        .unwrap();
+        let fused_bf16 = fused_dequant_pack_hybrid_kv::<bf16>(
+            &k_bytes,
+            &v_bytes,
+            is_q8_0,
+            n_tokens,
+            u32::from(n_kv_heads),
+            u32::from(head_dim),
+        )
+        .unwrap();
+        assert_eq!(fused_f32, packed_ref_f32, "{label}: F32 mismatch");
+        assert_eq!(fused_bf16, packed_ref_bf16, "{label}: BF16 mismatch");
+    }
+
+    // Negative finiteness & canonicality checks on fused path
+    let bad_bf16_layer = MkkvLayer {
+        layer_id: 5,
+        head_dim: 32,
+        is_global: true,
+        quant: Some(KvQuantKind::Bf16),
+        k_data: [0xC0u8, 0x7Fu8].repeat(32), // NaN BF16
+        v_data: vec![0u8; 64],
+        k_scales_f16: Vec::new(),
+        v_scales_f16: Vec::new(),
+    };
+    assert!(fused_dequant_pack_mkkv_layer::<bf16>(&bad_bf16_layer, KvQuantKind::Bf16, 1, 1, None).is_err());
+
+    let bad_int8_layer = MkkvLayer {
+        layer_id: 5,
+        head_dim: 32,
+        is_global: true,
+        quant: Some(KvQuantKind::Int8Group32),
+        k_data: vec![0x80u8; 32], // -128 non-canonical
+        v_data: vec![0u8; 32],
+        k_scales_f16: [0x00u8, 0x3Cu8].to_vec(), // 1.0 FP16
+        v_scales_f16: [0x00u8, 0x3Cu8].to_vec(),
+    };
+    assert!(fused_dequant_pack_mkkv_layer::<bf16>(&bad_int8_layer, KvQuantKind::Int8Group32, 1, 1, None).is_err());
+}
+
+#[uzu_test]
+fn test_verify_cached_page_zero_copy_arc_and_policy_enforcement() {
+    let (blob, _) = make_mkkv_v1_or_v2_blob(
+        4,
+        BOLT_KV_HEADS,
+        BOLT_GLOBAL_HEAD_DIM,
+        &[5, 11, 17, 23],
+        &[KvQuantKind::Int4Group32; 4],
+        false,
+    );
+    let expected_crc = crc32_ieee(&blob);
+    let expected_sha = sha256_hex(&blob);
+    let cfg = MongrelKVConfig::default();
+
+    let put_req = MongrelKVRequest {
+        tenant_id: Some("tenant-a".to_string()),
+        ..MongrelKVRequest::default()
+    };
+    let (cached_page, cached_crc) = verify_page_bytes_for_cache(&blob, &put_req, &cfg).unwrap();
+    assert_eq!(cached_crc, expected_crc);
+    assert_eq!(cached_page.page_sha256, expected_sha);
+    let cached_arc = Arc::new(cached_page);
+
+    // 1. Exact matching request returns the SAME Arc pointer (zero allocation, zero payload clone)!
+    let hit_same = verify_cached_page(
+        &cached_arc,
+        cached_crc,
+        &MongrelKVRequest {
+            tenant_id: Some("tenant-a".to_string()),
+            expected_crc32: Some(expected_crc),
+            expected_sha256: Some(expected_sha.clone()),
+            ..MongrelKVRequest::default()
+        },
+        &cfg,
+    )
+    .unwrap();
+    assert!(Arc::ptr_eq(&cached_arc, &hit_same), "exact cached hit must return identical Arc");
+
+    // 2. Request with different system_prompt_sha256 rebinds salt while sharing the EXACT SAME MkkvPage Arc!
+    let hit_rebound = verify_cached_page(
+        &cached_arc,
+        cached_crc,
+        &MongrelKVRequest {
+            tenant_id: Some("tenant-a".to_string()),
+            system_prompt_sha256: Some(sha256_hex(b"system-prompt-v2")),
+            ..MongrelKVRequest::default()
+        },
+        &cfg,
+    )
+    .unwrap();
+    assert_ne!(hit_rebound.isolation_salt, cached_arc.isolation_salt);
+    match (&cached_arc.payload, &hit_rebound.payload) {
+        (VerifiedMongrelKVPayload::Mkkv(a), VerifiedMongrelKVPayload::Mkkv(b)) => {
+            assert!(Arc::ptr_eq(a, b), "rebound cached hit must share Arc<MkkvPage> with zero copy");
+        },
+        _ => panic!("expected Mkkv payload"),
+    }
+
+    // 3. Wrong expected_crc32 / expected_sha256 / require_manifest still fail closed in O(1)!
+    assert!(matches!(
+        verify_cached_page(
+            &cached_arc,
+            cached_crc,
+            &MongrelKVRequest {
+                tenant_id: Some("tenant-a".to_string()),
+                expected_crc32: Some(expected_crc ^ 1),
+                ..MongrelKVRequest::default()
+            },
+            &cfg,
+        ),
+        Err(MongrelKVError::Security(_))
+    ));
+    assert!(matches!(
+        verify_cached_page(
+            &cached_arc,
+            cached_crc,
+            &MongrelKVRequest {
+                tenant_id: Some("tenant-a".to_string()),
+                expected_sha256: Some("0".repeat(64)),
+                ..MongrelKVRequest::default()
+            },
+            &cfg,
+        ),
+        Err(MongrelKVError::Security(_))
+    ));
+    let mut strict_cfg = cfg.clone();
+    strict_cfg.security_policy.require_manifest = true;
+    assert!(matches!(
+        verify_cached_page(&cached_arc, cached_crc, &put_req, &strict_cfg),
+        Err(MongrelKVError::Security(_))
+    ));
 }

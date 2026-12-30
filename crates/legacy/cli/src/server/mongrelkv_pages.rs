@@ -5,10 +5,7 @@ use std::{
 };
 
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64_STANDARD};
-use mongrelkv::{
-    CascadeStatePage, MAX_HYBRID_PAGE_BYTES, MAX_MKKV_BLOB_BYTES, PageFormat, Qwen4StatePage, decode_mkkv_with_options,
-    sha256_hex,
-};
+use mongrelkv::{MAX_HYBRID_PAGE_BYTES, MAX_MKKV_BLOB_BYTES};
 use rocket::{
     Request, State,
     data::{ByteUnit, Data},
@@ -20,7 +17,10 @@ use rocket::{
     serde::json::Json,
 };
 use serde::{Deserialize, Serialize};
-use uzu_engine::mongrelkv::{MongrelKVConfig, MongrelKVRequest, verify_loaded_bytes};
+use uzu_engine::mongrelkv::{
+    MongrelKVConfig, MongrelKVError, MongrelKVRequest, VerifiedMongrelKVPage, VerifiedMongrelKVPayload,
+    verify_page_bytes_for_cache,
+};
 
 use crate::server::{
     ChatState, ServerState,
@@ -31,15 +31,22 @@ pub const DEFAULT_PAGE_STORE_MAX_ENTRIES: usize = 64;
 pub const DEFAULT_PAGE_STORE_MAX_BYTES: usize = 512 * 1024 * 1024;
 const MAX_LABEL_LEN: usize = 128;
 
+/// Pre-verified, `Arc`-shared cached MongrelKV page entry.
+///
+/// `PUT /v1/mongrelkv/pages` decodes, validates, and hashes the wire blob once;
+/// subsequent `page_handle` hits clone only the `Arc` (zero 50-350 MiB wire copy
+/// under the mutex, zero re-decode, and zero full-blob re-hash).
 #[derive(Debug, Clone)]
-pub struct CachedPageBlob {
-    pub blob: Vec<u8>,
+pub struct CachedPageEntry {
+    pub verified: Arc<VerifiedMongrelKVPage>,
+    pub crc32: u32,
     pub sha256: String,
+    pub bytes_len: usize,
 }
 
 #[derive(Debug, Default)]
 struct StoreInner {
-    entries: HashMap<(String, String), CachedPageBlob>,
+    entries: HashMap<(String, String), CachedPageEntry>,
     order: VecDeque<(String, String)>,
     total_bytes: usize,
 }
@@ -82,6 +89,7 @@ impl MongrelKVPageStore {
         self.len() == 0
     }
 
+    #[cfg(test)]
     pub fn put(
         &self,
         tenant_id: &str,
@@ -103,35 +111,76 @@ impl MongrelKVPageStore {
                 format!("MongrelKV page size {} exceeds cache budget {}", blob.len(), self.max_total_bytes),
             ));
         }
-        let (fmt_label, n_tokens, n_layers) = inspect_wire_page(&blob, strict_bolt_geometry)?;
-        let sha = sha256_hex(&blob);
+        let cfg = MongrelKVConfig {
+            strict_bolt_geometry,
+            ..MongrelKVConfig::default()
+        };
+        let req = MongrelKVRequest {
+            tenant_id: Some(tenant.clone()),
+            ..MongrelKVRequest::default()
+        };
+        let bytes_len = blob.len();
+        let (verified, crc32) = verify_page_bytes_for_cache(&blob, &req, &cfg).map_err(map_put_error)?;
+        drop(blob);
+        self.put_verified(&tenant, requested_handle, Arc::new(verified), crc32, bytes_len)
+    }
+
+    pub fn put_verified(
+        &self,
+        tenant_id: &str,
+        requested_handle: Option<&str>,
+        verified: Arc<VerifiedMongrelKVPage>,
+        crc32: u32,
+        bytes_len: usize,
+    ) -> Result<PutPageResponse, (&'static str, String)> {
+        let tenant = normalize_label(tenant_id, "tenant_id", true)?;
+        let max_blob = MAX_MKKV_BLOB_BYTES.max(MAX_HYBRID_PAGE_BYTES);
+        if bytes_len == 0 || bytes_len > max_blob {
+            return Err((
+                "invalid_mongrel_kv_page",
+                format!("MongrelKV page byte length {bytes_len} outside [1, {max_blob}]"),
+            ));
+        }
+        if bytes_len > self.max_total_bytes {
+            return Err((
+                "invalid_mongrel_kv_request",
+                format!("MongrelKV page size {bytes_len} exceeds cache budget {}", self.max_total_bytes),
+            ));
+        }
+        let (fmt_label, n_tokens, n_layers) = match &verified.payload {
+            VerifiedMongrelKVPayload::Mkkv(page) => ("mkkv", page.n_tokens, page.layers.len()),
+            VerifiedMongrelKVPayload::Mhsp(page) => ("mhsp", page.envelope.n_pos, page.layers.len()),
+        };
+        let sha = verified.page_sha256.clone();
         let handle = match requested_handle {
             Some(h) if !h.trim().is_empty() => normalize_label(h, "page_handle", false)?,
             _ => format!("mk_{}", &sha[..24]),
         };
-        let nbytes = blob.len();
-        let entry = CachedPageBlob {
-            blob,
+        let entry = CachedPageEntry {
+            verified,
+            crc32,
             sha256: sha.clone(),
+            bytes_len,
         };
         let key = (tenant, handle.clone());
         let mut guard = self.inner.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         if let Some(prev) = guard.entries.remove(&key) {
-            guard.total_bytes = guard.total_bytes.saturating_sub(prev.blob.len());
+            guard.total_bytes = guard.total_bytes.saturating_sub(prev.bytes_len);
             guard.order.retain(|k| k != &key);
         }
-        while guard.entries.len() >= self.max_entries || guard.total_bytes.saturating_add(nbytes) > self.max_total_bytes
+        while guard.entries.len() >= self.max_entries
+            || guard.total_bytes.saturating_add(bytes_len) > self.max_total_bytes
         {
             let Some(oldest) = guard.order.pop_front() else {
                 break;
             };
             if let Some(removed) = guard.entries.remove(&oldest) {
-                guard.total_bytes = guard.total_bytes.saturating_sub(removed.blob.len());
+                guard.total_bytes = guard.total_bytes.saturating_sub(removed.bytes_len);
             }
         }
         guard.entries.insert(key.clone(), entry);
         guard.order.push_back(key);
-        guard.total_bytes = guard.total_bytes.saturating_add(nbytes);
+        guard.total_bytes = guard.total_bytes.saturating_add(bytes_len);
         drop(guard);
 
         Ok(PutPageResponse {
@@ -141,7 +190,7 @@ impl MongrelKVPageStore {
             format: fmt_label.to_string(),
             n_tokens,
             n_layers,
-            bytes: nbytes,
+            bytes: bytes_len,
         })
     }
 
@@ -149,7 +198,7 @@ impl MongrelKVPageStore {
         &self,
         tenant_id: &str,
         handle: &str,
-    ) -> Result<CachedPageBlob, (&'static str, String)> {
+    ) -> Result<CachedPageEntry, (&'static str, String)> {
         let tenant = normalize_label(tenant_id, "tenant_id", true)?;
         let clean_handle = normalize_label(handle, "page_handle", false)?;
         let guard = self.inner.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -168,13 +217,22 @@ impl MongrelKVPageStore {
         let key = (tenant, clean_handle);
         let mut guard = self.inner.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         if let Some(removed) = guard.entries.remove(&key) {
-            guard.total_bytes = guard.total_bytes.saturating_sub(removed.blob.len());
+            guard.total_bytes = guard.total_bytes.saturating_sub(removed.bytes_len);
             guard.order.retain(|k| k != &key);
             Ok(true)
         } else {
             Ok(false)
         }
     }
+}
+
+fn map_put_error(err: MongrelKVError) -> (&'static str, String) {
+    let code = match &err {
+        MongrelKVError::UnsupportedArchitecture(_) => "unsupported_mongrel_kv_architecture",
+        MongrelKVError::Security(_) => "mongrel_kv_security_error",
+        _ => "invalid_mongrel_kv_page",
+    };
+    (code, err.to_string())
 }
 
 fn normalize_label(
@@ -202,39 +260,6 @@ fn normalize_label(
         ));
     }
     Ok(s.to_string())
-}
-
-fn inspect_wire_page(
-    blob: &[u8],
-    strict_bolt_geometry: bool,
-) -> Result<(&'static str, u32, usize), (&'static str, String)> {
-    let fmt = PageFormat::detect(blob).map_err(|e| ("invalid_mongrel_kv_page", e.to_string()))?;
-    match fmt {
-        PageFormat::Mkkv => {
-            let page = decode_mkkv_with_options(blob, strict_bolt_geometry)
-                .map_err(|e| ("invalid_mongrel_kv_page", e.to_string()))?;
-            if page.n_tokens == 0 {
-                return Err(("invalid_mongrel_kv_page", "MKKV page has n_tokens == 0".to_string()));
-            }
-            Ok(("mkkv", page.n_tokens, page.layers.len()))
-        },
-        PageFormat::Mhsp => {
-            let page = Qwen4StatePage::decode(blob).map_err(|e| ("invalid_mongrel_kv_page", e.to_string()))?;
-            page.recurrent_quant().map_err(|e| ("invalid_mongrel_kv_page", e.to_string()))?;
-            if page.envelope.n_pos == 0 {
-                return Err(("invalid_mongrel_kv_page", "MHSP page has n_pos == 0".to_string()));
-            }
-            Ok(("mhsp", page.envelope.n_pos, page.layers.len()))
-        },
-        PageFormat::Chsp => {
-            let _ = CascadeStatePage::decode(blob).map_err(|e| ("invalid_mongrel_kv_page", e.to_string()))?;
-            Err((
-                "unsupported_mongrel_kv_architecture",
-                "CHSP (Cascade 3 Mamba-2 hybrid) is not supported by uzu-engine: no Mamba-2 SSM mixer exists"
-                    .to_string(),
-            ))
-        },
-    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -463,29 +488,29 @@ pub async fn handle_put_mongrelkv_page(
         (tenant, handle, decoded)
     };
 
-    // Pre-validate against the loaded model architecture when validator is available.
-    if let Some(validator) = chat.mongrel_kv_validator.as_ref() {
-        let req = MongrelKVRequest {
-            tenant_id: Some(tenant.clone()),
-            ..MongrelKVRequest::default()
-        };
-        let verified = verify_loaded_bytes(
-            &blob,
-            None,
-            None,
-            &req,
-            &chat.mongrel_kv_config,
-            &chat.mongrel_kv_config.security_policy,
-        )
-        .map_err(|e| err_resp(Status::BadRequest, "invalid_mongrel_kv_page", e.to_string()))?;
-        if let Err(detail) = validator(Arc::new(verified) as Arc<dyn Any + Send + Sync>) {
-            return Err(err_resp(Status::BadRequest, "invalid_mongrel_kv_page", detail));
-        }
+    // Decode, hash, and verify once on PUT; validate against the loaded model architecture
+    // when available, then store the pre-verified `Arc<VerifiedMongrelKVPage>` directly.
+    let bytes_len = blob.len();
+    let req = MongrelKVRequest {
+        tenant_id: Some(tenant.clone()),
+        ..MongrelKVRequest::default()
+    };
+    let (verified, crc32) = verify_page_bytes_for_cache(&blob, &req, &chat.mongrel_kv_config).map_err(|e| {
+        let (code, msg) = map_put_error(e);
+        err_resp(Status::BadRequest, code, msg)
+    })?;
+    drop(blob);
+    let verified = Arc::new(verified);
+
+    if let Some(validator) = chat.mongrel_kv_validator.as_ref()
+        && let Err(detail) = validator(Arc::clone(&verified) as Arc<dyn Any + Send + Sync>)
+    {
+        return Err(err_resp(Status::BadRequest, "invalid_mongrel_kv_page", detail));
     }
 
     let summary = chat
         .mongrel_kv_page_store
-        .put(&tenant, handle.as_deref(), blob, chat.mongrel_kv_config.strict_bolt_geometry)
+        .put_verified(&tenant, handle.as_deref(), verified, crc32, bytes_len)
         .map_err(|(code, msg)| err_resp(Status::BadRequest, code, msg))?;
     Ok(Json(summary))
 }

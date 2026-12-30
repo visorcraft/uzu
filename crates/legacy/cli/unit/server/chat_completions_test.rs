@@ -1224,6 +1224,42 @@ fn mongrel_kv_non_bolt_page_store_props_and_thinking_rejection() {
     .expect("owning tenant must resolve cached non-Bolt page_handle");
     assert_eq!(ok.n_tokens, 2);
 
+    // Zero-copy guarantee: repeated page_handle lookups share the exact same underlying Arc<MkkvPage>
+    // (zero 50-350 MiB wire clone under Mutex, zero re-decode, zero re-hash).
+    let cached_entry = store.get("tenant-a", "non-bolt-h1").unwrap();
+    let ok2 = parse_and_verify_mongrel_kv_with_store(
+        &serde_json::json!({ "page_handle": "non-bolt-h1", "tenant_id": "tenant-a" }),
+        &[],
+        &cfg,
+        Some(&store),
+    )
+    .expect("second owning tenant lookup must also resolve zero-copy");
+    match (&cached_entry.verified.payload, &ok.payload, &ok2.payload) {
+        (
+            uzu_engine::mongrelkv::VerifiedMongrelKVPayload::Mkkv(stored),
+            uzu_engine::mongrelkv::VerifiedMongrelKVPayload::Mkkv(p1),
+            uzu_engine::mongrelkv::VerifiedMongrelKVPayload::Mkkv(p2),
+        ) => {
+            assert!(Arc::ptr_eq(stored, p1), "first page_handle hit must share Arc<MkkvPage>");
+            assert!(Arc::ptr_eq(stored, p2), "second page_handle hit must share Arc<MkkvPage>");
+        },
+        _ => panic!("expected Mkkv payload"),
+    }
+
+    // Strict Bolt geometry policy enforced even on cached non-Bolt handles!
+    let strict_cfg = MongrelKVConfig {
+        strict_bolt_geometry: true,
+        ..cfg.clone()
+    };
+    let strict_err = parse_and_verify_mongrel_kv_with_store(
+        &serde_json::json!({ "page_handle": "non-bolt-h1", "tenant_id": "tenant-a" }),
+        &[],
+        &strict_cfg,
+        Some(&store),
+    )
+    .expect_err("strict_bolt_geometry must reject cached non-Bolt page_handle");
+    assert_eq!(strict_err.code, "invalid_mongrel_kv_page");
+
     let cross = parse_and_verify_mongrel_kv_with_store(
         &serde_json::json!({ "page_handle": "non-bolt-h1", "tenant_id": "tenant-b" }),
         &[],

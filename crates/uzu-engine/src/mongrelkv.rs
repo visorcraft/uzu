@@ -24,15 +24,19 @@ use std::{
     any::Any,
     collections::{BTreeMap, BTreeSet},
     path::{Path, PathBuf},
+    sync::Arc,
 };
 
+use half::{bf16, f16};
 use mongrelkv::{
-    CascadeStatePage, MAX_HYBRID_PAGE_BYTES, MAX_MANIFEST_BYTES, MAX_MKKV_BLOB_BYTES, MHSP_LAYER_TYPE_GDN,
-    MHSP_LAYER_TYPE_QSA, MemoryPageManifest, MkkvPage, PageFormat, PageSecurityPolicy, PartialRopeDeltaTable,
-    Qwen4StatePage, RopeStyle, decode_mkkv_with_options, dequantize_hybrid_kv_to_f32, dequantize_mkkv_layer_to_f32,
-    escape_standard_cache_salt, parse_manifest_json, read_confined_file, sha256_hex,
-    try_compute_prefix_cache_isolation_salt, verify_page_security,
+    BOLT_GLOBAL_HEAD_DIM, BOLT_KV_HEADS, BOLT_LOCAL_HEAD_DIM, CascadeStatePage, KvQuantKind, MAX_HYBRID_PAGE_BYTES,
+    MAX_MANIFEST_BYTES, MAX_MKKV_BLOB_BYTES, MHSP_LAYER_TYPE_GDN, MHSP_LAYER_TYPE_QSA, MemoryPageManifest, MkkvLayer,
+    MkkvPage, PageFormat, PageSecurityPolicy, PartialRopeDeltaTable, Qwen4StatePage, RopeStyle, crc32_ieee,
+    decode_mkkv_with_options, dequantize_hybrid_kv_to_f32, escape_standard_cache_salt, parse_manifest_json,
+    read_confined_file, sha256_hex, try_compute_prefix_cache_isolation_salt, verify_page_security,
 };
+#[cfg(not(target_arch = "wasm32"))]
+use rayon::prelude::*;
 use thiserror::Error;
 
 use crate::{
@@ -171,10 +175,14 @@ impl From<mongrelkv::Error> for MongrelKVError {
 }
 
 /// Decoded and cryptographically verified payload ready for atomic engine hydration.
+///
+/// Wraps decoded layer payloads in `Arc` so cached `page_handle` hits rebind
+/// per-request metadata (such as `isolation_salt` or `rope_*`) in O(1) without
+/// copying 50-350 MiB KV buffers.
 #[derive(Debug, Clone)]
 pub enum VerifiedMongrelKVPayload {
-    Mkkv(MkkvPage),
-    Mhsp(Qwen4StatePage),
+    Mkkv(Arc<MkkvPage>),
+    Mhsp(Arc<Qwen4StatePage>),
 }
 
 /// Immutable, pre-verified MongrelKV page artifact returned by
@@ -391,10 +399,274 @@ pub fn verify_page_bytes(
     verify_loaded_bytes(blob, manifest, raw_sidecar, request, config, &effective_policy)
 }
 
+/// Decode, verify, and precompute `(VerifiedMongrelKVPage, crc32)` once for
+/// in-memory `page_handle` cache insertion (single decode + single SHA-256 +
+/// single CRC32).
+pub fn verify_page_bytes_for_cache(
+    blob: &[u8],
+    request: &MongrelKVRequest,
+    config: &MongrelKVConfig,
+) -> Result<(VerifiedMongrelKVPage, u32), MongrelKVError> {
+    let effective_policy = build_effective_policy(&config.security_policy, request)?;
+    let crc32 = crc32_ieee(blob);
+    let verified = verify_loaded_bytes_inner(blob, Some(crc32), None, None, request, config, &effective_policy)?;
+    Ok((verified, crc32))
+}
+
+/// Verify an already-cached, pre-decoded [`VerifiedMongrelKVPage`] against a
+/// per-request [`MongrelKVRequest`] and server [`MongrelKVConfig`] in O(1) time
+/// (zero wire copy, zero re-decode, zero full-blob SHA-256/CRC32 re-hashing).
+pub fn verify_cached_page(
+    cached: &Arc<VerifiedMongrelKVPage>,
+    cached_crc32: u32,
+    request: &MongrelKVRequest,
+    config: &MongrelKVConfig,
+) -> Result<Arc<VerifiedMongrelKVPage>, MongrelKVError> {
+    let effective_policy = build_effective_policy(&config.security_policy, request)?;
+    if let Some(exp_crc) = effective_policy.expected_crc32
+        && cached_crc32 != exp_crc
+    {
+        return Err(MongrelKVError::Security(format!(
+            "page CRC32 mismatch: actual 0x{cached_crc32:08x} != expected 0x{exp_crc:08x}"
+        )));
+    }
+    if let Some(ref exp_sha) = effective_policy.expected_sha256
+        && !eq_hex_ascii_ci(&cached.page_sha256, exp_sha)
+    {
+        return Err(MongrelKVError::Security("page SHA-256 digest mismatch".to_string()));
+    }
+    if let Some(ref m) = cached.manifest
+        && (!m.content_hash.is_empty() || !m.checksum.is_empty())
+    {
+        return Err(MongrelKVError::Security(
+            "cached manifest declares content_hash/checksum without retained .raw sidecar".to_string(),
+        ));
+    }
+
+    let mut policy_no_blob_hashes = effective_policy.clone();
+    policy_no_blob_hashes.expected_crc32 = None;
+    policy_no_blob_hashes.expected_sha256 = None;
+    if cached.manifest.is_some() && policy_no_blob_hashes.current_unix_ts.is_none() {
+        let now_u64 = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_err(|err| MongrelKVError::Security(format!("system clock precedes UNIX_EPOCH: {err}")))?
+            .as_secs();
+        let now_i64 = i64::try_from(now_u64)
+            .map_err(|_| MongrelKVError::Security("system clock timestamp overflows i64".to_string()))?;
+        policy_no_blob_hashes.current_unix_ts = Some(now_i64);
+    }
+
+    let manifest_origin = cached.manifest.as_ref().and_then(|m| m.captured_token_origin);
+    if let (Some(req_origin), Some(man_origin)) = (request.captured_token_origin, manifest_origin)
+        && req_origin != man_origin
+    {
+        return Err(MongrelKVError::Security(format!(
+            "request captured_token_origin ({req_origin}) disagrees with manifest captured_token_origin ({man_origin})"
+        )));
+    }
+    let captured_token_origin = request.captured_token_origin.or(manifest_origin).unwrap_or(0);
+    let effective_sys_prompt = request
+        .system_prompt_sha256
+        .as_deref()
+        .or_else(|| cached.manifest.as_ref().and_then(|m| m.system_prompt_sha256.as_deref()))
+        .or(effective_policy.expected_system_prompt_sha256.as_deref());
+    let effective_base_fp = request
+        .base_fingerprint
+        .as_deref()
+        .or_else(|| cached.manifest.as_ref().and_then(|m| m.base_fingerprint.as_ref()?.vo_basis_sha256.as_deref()))
+        .or(effective_policy.expected_base_fingerprint.as_deref());
+
+    let rope_base = request.rope_base.or(config.default_rope_base);
+    let rope_dim = request.rope_dim.or(config.default_rope_dim);
+    let rope_style = request.rope_style.unwrap_or(config.default_rope_style);
+
+    match &cached.payload {
+        VerifiedMongrelKVPayload::Mkkv(page) => {
+            if config.strict_bolt_geometry {
+                if page.n_kv_heads != BOLT_KV_HEADS {
+                    return Err(MongrelKVError::Validation(format!(
+                        "MKKV n_kv_heads ({}) does not match Bolt E4B ({BOLT_KV_HEADS})",
+                        page.n_kv_heads
+                    )));
+                }
+                for layer in &page.layers {
+                    let exp_hd = if layer.is_global {
+                        BOLT_GLOBAL_HEAD_DIM
+                    } else {
+                        BOLT_LOCAL_HEAD_DIM
+                    };
+                    if layer.head_dim != exp_hd {
+                        return Err(MongrelKVError::Validation(format!(
+                            "MKKV layer {} head_dim ({}) does not match Bolt E4B ({exp_hd})",
+                            layer.layer_id, layer.head_dim
+                        )));
+                    }
+                }
+            }
+            verify_page_security(
+                &[],
+                &policy_no_blob_hashes,
+                cached.manifest.as_ref(),
+                None,
+                Some(page.as_ref()),
+                None,
+                request.system_prompt_sha256.as_deref(),
+                request.base_fingerprint.as_deref(),
+            )?;
+            let origin_tag;
+            let page_refs: Vec<&str> = if captured_token_origin != 0 {
+                origin_tag = format!("origin:{captured_token_origin}");
+                vec![cached.page_sha256.as_str(), origin_tag.as_str()]
+            } else {
+                vec![cached.page_sha256.as_str()]
+            };
+            let isolation_salt = try_compute_prefix_cache_isolation_salt(
+                request.tenant_id.as_deref().unwrap_or(""),
+                &page_refs,
+                effective_sys_prompt,
+                effective_base_fp,
+                request.pos_offset,
+            )?;
+            if cached.pos_offset == request.pos_offset
+                && cached.captured_token_origin == captured_token_origin
+                && cached.rope_base == rope_base
+                && cached.rope_dim == rope_dim
+                && cached.rope_style == rope_style
+                && cached.swa_unpopulated_policy == config.swa_unpopulated_policy
+                && cached.isolation_salt == isolation_salt
+            {
+                return Ok(Arc::clone(cached));
+            }
+            Ok(Arc::new(VerifiedMongrelKVPage {
+                format: cached.format,
+                page_sha256: cached.page_sha256.clone(),
+                isolation_salt,
+                pos_offset: request.pos_offset,
+                captured_token_origin,
+                n_tokens: cached.n_tokens,
+                rope_base,
+                rope_dim,
+                rope_style,
+                swa_unpopulated_policy: config.swa_unpopulated_policy,
+                manifest: cached.manifest.clone(),
+                payload: cached.payload.clone(),
+            }))
+        },
+        VerifiedMongrelKVPayload::Mhsp(page) => {
+            verify_page_security(
+                &[],
+                &policy_no_blob_hashes,
+                cached.manifest.as_ref(),
+                None,
+                None,
+                Some(&page.envelope),
+                request.system_prompt_sha256.as_deref(),
+                request.base_fingerprint.as_deref(),
+            )?;
+            if request.pos_offset != 0 {
+                return Err(MongrelKVError::Validation(format!(
+                    "MHSP recurrent state requires pos_offset == 0, got {}",
+                    request.pos_offset
+                )));
+            }
+            if captured_token_origin != 0 {
+                return Err(MongrelKVError::Validation(format!(
+                    "MHSP recurrent state requires captured_token_origin == 0, got {captured_token_origin}"
+                )));
+            }
+            let isolation_salt = try_compute_prefix_cache_isolation_salt(
+                request.tenant_id.as_deref().unwrap_or(""),
+                &[cached.page_sha256.as_str()],
+                effective_sys_prompt,
+                effective_base_fp,
+                0,
+            )?;
+            if cached.pos_offset == 0
+                && cached.captured_token_origin == 0
+                && cached.rope_base == rope_base
+                && cached.rope_dim == rope_dim
+                && cached.rope_style == rope_style
+                && cached.swa_unpopulated_policy == config.swa_unpopulated_policy
+                && cached.isolation_salt == isolation_salt
+            {
+                return Ok(Arc::clone(cached));
+            }
+            Ok(Arc::new(VerifiedMongrelKVPage {
+                format: cached.format,
+                page_sha256: cached.page_sha256.clone(),
+                isolation_salt,
+                pos_offset: 0,
+                captured_token_origin: 0,
+                n_tokens: cached.n_tokens,
+                rope_base,
+                rope_dim,
+                rope_style,
+                swa_unpopulated_policy: config.swa_unpopulated_policy,
+                manifest: cached.manifest.clone(),
+                payload: cached.payload.clone(),
+            }))
+        },
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn verify_page_security_prehashed(
+    blob: &[u8],
+    precomputed_crc32: Option<u32>,
+    page_sha256: &str,
+    effective_policy: &PageSecurityPolicy,
+    manifest: Option<&MemoryPageManifest>,
+    raw_sidecar: Option<&[u8]>,
+    mkkv_page: Option<&MkkvPage>,
+    hybrid_envelope: Option<&mongrelkv::HybridEnvelope>,
+    request_system_prompt_sha256: Option<&str>,
+    request_base_fingerprint: Option<&str>,
+) -> Result<(), MongrelKVError> {
+    if let Some(exp_crc) = effective_policy.expected_crc32 {
+        let actual_crc = precomputed_crc32.unwrap_or_else(|| crc32_ieee(blob));
+        if actual_crc != exp_crc {
+            return Err(MongrelKVError::Security(format!(
+                "page CRC32 mismatch: actual 0x{actual_crc:08x} != expected 0x{exp_crc:08x}"
+            )));
+        }
+    }
+    if let Some(ref exp_sha) = effective_policy.expected_sha256
+        && !eq_hex_ascii_ci(page_sha256, exp_sha)
+    {
+        return Err(MongrelKVError::Security("page SHA-256 digest mismatch".to_string()));
+    }
+    let mut policy_remaining = effective_policy.clone();
+    policy_remaining.expected_crc32 = None;
+    policy_remaining.expected_sha256 = None;
+    verify_page_security(
+        blob,
+        &policy_remaining,
+        manifest,
+        raw_sidecar,
+        mkkv_page,
+        hybrid_envelope,
+        request_system_prompt_sha256,
+        request_base_fingerprint,
+    )?;
+    Ok(())
+}
+
 /// Verify an already-loaded byte buffer (used by [`load_and_verify_page`] and
 /// deterministic unit tests).
 pub fn verify_loaded_bytes(
     blob: &[u8],
+    manifest: Option<MemoryPageManifest>,
+    raw_sidecar: Option<&[u8]>,
+    request: &MongrelKVRequest,
+    config: &MongrelKVConfig,
+    effective_policy: &PageSecurityPolicy,
+) -> Result<VerifiedMongrelKVPage, MongrelKVError> {
+    verify_loaded_bytes_inner(blob, None, manifest, raw_sidecar, request, config, effective_policy)
+}
+
+fn verify_loaded_bytes_inner(
+    blob: &[u8],
+    precomputed_crc32: Option<u32>,
     manifest: Option<MemoryPageManifest>,
     raw_sidecar: Option<&[u8]>,
     request: &MongrelKVRequest,
@@ -442,8 +714,10 @@ pub fn verify_loaded_bytes(
     match format {
         PageFormat::Mkkv => {
             let page = decode_mkkv_with_options(blob, config.strict_bolt_geometry)?;
-            verify_page_security(
+            verify_page_security_prehashed(
                 blob,
+                precomputed_crc32,
+                &page_sha256,
                 effective_policy,
                 manifest.as_ref(),
                 raw_sidecar,
@@ -482,13 +756,15 @@ pub fn verify_loaded_bytes(
                 rope_style,
                 swa_unpopulated_policy: config.swa_unpopulated_policy,
                 manifest,
-                payload: VerifiedMongrelKVPayload::Mkkv(page),
+                payload: VerifiedMongrelKVPayload::Mkkv(Arc::new(page)),
             })
         },
         PageFormat::Mhsp => {
             let page = Qwen4StatePage::decode(blob)?;
-            verify_page_security(
+            verify_page_security_prehashed(
                 blob,
+                precomputed_crc32,
+                &page_sha256,
                 effective_policy,
                 manifest.as_ref(),
                 raw_sidecar,
@@ -548,15 +824,17 @@ pub fn verify_loaded_bytes(
                 rope_style,
                 swa_unpopulated_policy: config.swa_unpopulated_policy,
                 manifest,
-                payload: VerifiedMongrelKVPayload::Mhsp(page),
+                payload: VerifiedMongrelKVPayload::Mhsp(Arc::new(page)),
             })
         },
         PageFormat::Chsp => {
             // Decode and verify security first so corrupt/tampered CHSP blobs report
             // exact validation/security errors; valid CHSP pages fail closed cleanly.
             let page = CascadeStatePage::decode(blob)?;
-            verify_page_security(
+            verify_page_security_prehashed(
                 blob,
+                precomputed_crc32,
+                &page_sha256,
                 effective_policy,
                 manifest.as_ref(),
                 raw_sidecar,
@@ -697,6 +975,7 @@ fn validate_inv_freq_rebase_params(
     }
 }
 
+#[cfg(test)]
 fn rebase_keys_with_inv_freqs(
     layer_id: u32,
     keys: &mut [f32],
@@ -750,18 +1029,465 @@ fn rebase_keys_with_inv_freqs(
     Ok(())
 }
 
+/// Interleaved `[n_tokens, 2 * n_kv_heads * head_dim]` buffer matching the
+/// target `AttentionPrepareKernel` element dtype (`DataType::BF16` or `DataType::F32`).
+#[derive(Debug, Clone)]
+pub(crate) enum StagedPackedKv {
+    Bf16(Vec<bf16>),
+    F32(Vec<f32>),
+}
+
+impl StagedPackedKv {
+    fn data_type(&self) -> DataType {
+        match self {
+            Self::Bf16(_) => DataType::BF16,
+            Self::F32(_) => DataType::F32,
+        }
+    }
+
+    fn len(&self) -> usize {
+        match self {
+            Self::Bf16(v) => v.len(),
+            Self::F32(v) => v.len(),
+        }
+    }
+}
+
+fn target_prepare_dtype(layer_data_type: DataType) -> DataType {
+    match layer_data_type {
+        DataType::F32 => DataType::F32,
+        // All four backends (Cpu, Metal, Vulkan, WebGPU) specialize AttentionPrepare
+        // for {BF16, F32}; pack non-F32 layers directly into compact BF16 (2x smaller).
+        _ => DataType::BF16,
+    }
+}
+
+trait PackElem: Copy + Send + Sync {
+    fn zero() -> Self;
+    fn from_finite_f32(v: f32) -> Result<Self, MongrelKVError>;
+    fn from_bf16_bits_finite(bits: u16) -> Result<Self, MongrelKVError>;
+}
+
+impl PackElem for f32 {
+    #[inline(always)]
+    fn zero() -> Self {
+        0.0
+    }
+
+    #[inline(always)]
+    fn from_finite_f32(v: f32) -> Result<Self, MongrelKVError> {
+        if !v.is_finite() {
+            return Err(MongrelKVError::Validation("KV tensor contains non-finite FP32 value".to_string()));
+        }
+        Ok(v)
+    }
+
+    #[inline(always)]
+    fn from_bf16_bits_finite(bits: u16) -> Result<Self, MongrelKVError> {
+        if (bits & 0x7F80) == 0x7F80 {
+            return Err(MongrelKVError::Validation(format!(
+                "MKKV BF16 payload contains non-finite value (0x{bits:04x})"
+            )));
+        }
+        Ok(f32::from_bits(u32::from(bits) << 16))
+    }
+}
+
+impl PackElem for bf16 {
+    #[inline(always)]
+    fn zero() -> Self {
+        bf16::ZERO
+    }
+
+    #[inline(always)]
+    fn from_finite_f32(v: f32) -> Result<Self, MongrelKVError> {
+        if !v.is_finite() {
+            return Err(MongrelKVError::Validation("KV tensor contains non-finite FP32 value".to_string()));
+        }
+        let b = bf16::from_f32(v);
+        if !b.is_finite() {
+            return Err(MongrelKVError::Validation(format!("KV value overflowed BF16 to non-finite ({v})")));
+        }
+        Ok(b)
+    }
+
+    #[inline(always)]
+    fn from_bf16_bits_finite(bits: u16) -> Result<Self, MongrelKVError> {
+        if (bits & 0x7F80) == 0x7F80 {
+            return Err(MongrelKVError::Validation(format!(
+                "MKKV BF16 payload contains non-finite value (0x{bits:04x})"
+            )));
+        }
+        Ok(bf16::from_bits(bits))
+    }
+}
+
+enum LayerRopePlan {
+    Table(PartialRopeDeltaTable),
+    InvFreqs {
+        style: RopeStyle,
+        head_dim: usize,
+        n_pairs: usize,
+        cos_sin: Vec<(f64, f64)>,
+    },
+}
+
+impl LayerRopePlan {
+    fn apply_head(
+        &self,
+        key: &mut [f32],
+    ) -> Result<(), MongrelKVError> {
+        match self {
+            Self::Table(table) => {
+                table.apply_in_place(key)?;
+                Ok(())
+            },
+            Self::InvFreqs {
+                style,
+                head_dim,
+                n_pairs,
+                cos_sin,
+            } => {
+                let half_head = head_dim / 2;
+                for (j, &(c, s)) in cos_sin.iter().enumerate() {
+                    let (idx0, idx1) = match style {
+                        RopeStyle::NeoX => (j, j + *n_pairs),
+                        RopeStyle::Norm => (2 * j, 2 * j + 1),
+                        RopeStyle::Gemma4Proportional => (j, j + half_head),
+                    };
+                    let x0 = f64::from(key[idx0]);
+                    let x1 = f64::from(key[idx1]);
+                    let y0 = (x0 * c - x1 * s) as f32;
+                    let y1 = (x0 * s + x1 * c) as f32;
+                    if !y0.is_finite() || !y1.is_finite() {
+                        return Err(MongrelKVError::Validation(
+                            "RoPE rebase produced non-finite key value".to_string(),
+                        ));
+                    }
+                    key[idx0] = y0;
+                    key[idx1] = y1;
+                }
+                Ok(())
+            },
+        }
+    }
+}
+
+#[inline]
+fn f16_bits_to_f32_finite(bits: u16) -> Result<f32, MongrelKVError> {
+    if (bits & 0x7C00) == 0x7C00 {
+        return Err(MongrelKVError::Validation(format!("KV payload contains non-finite FP16 value (0x{bits:04x})")));
+    }
+    Ok(f16::from_bits(bits).to_f32())
+}
+
+fn dequant_mkkv_slice_into<T: PackElem>(
+    data: &[u8],
+    scales_f16: &[u8],
+    quant: KvQuantKind,
+    dst: &mut [T],
+) -> Result<(), MongrelKVError> {
+    match quant {
+        KvQuantKind::Bf16 => {
+            for (&chunk, out) in data.as_chunks::<2>().0.iter().zip(dst.iter_mut()) {
+                let bits = u16::from_le_bytes(chunk);
+                *out = T::from_bf16_bits_finite(bits)?;
+            }
+            Ok(())
+        },
+        KvQuantKind::Int8Group32 => {
+            for ((grp, &sb), out_grp) in data
+                .as_chunks::<32>()
+                .0
+                .iter()
+                .zip(scales_f16.as_chunks::<2>().0.iter())
+                .zip(dst.as_chunks_mut::<32>().0)
+            {
+                let s_bits = u16::from_le_bytes(sb);
+                if (s_bits & 0x8000) != 0 {
+                    return Err(MongrelKVError::Validation(format!(
+                        "MKKV int8_g32 scale contains negative FP16 value (0x{s_bits:04x})"
+                    )));
+                }
+                let scale = f16_bits_to_f32_finite(s_bits)?;
+                for (&b, out) in grp.iter().zip(out_grp.iter_mut()) {
+                    let q = b as i8;
+                    if q == i8::MIN {
+                        return Err(MongrelKVError::Validation(
+                            "MKKV int8_g32 contains non-canonical quantized value -128".to_string(),
+                        ));
+                    }
+                    if s_bits == 0 && q != 0 {
+                        return Err(MongrelKVError::Validation(format!(
+                            "MKKV int8_g32 has zero scale with non-zero quantized element {q}"
+                        )));
+                    }
+                    *out = T::from_finite_f32(f32::from(q) * scale)?;
+                }
+            }
+            Ok(())
+        },
+        KvQuantKind::Int4Group32 => {
+            for ((grp, &sb), out_grp) in data
+                .as_chunks::<16>()
+                .0
+                .iter()
+                .zip(scales_f16.as_chunks::<2>().0.iter())
+                .zip(dst.as_chunks_mut::<32>().0)
+            {
+                let s_bits = u16::from_le_bytes(sb);
+                let scale = f16_bits_to_f32_finite(s_bits)?;
+                for (bi, &packed) in grp.iter().enumerate() {
+                    let lo = ((packed as i8) << 4) >> 4;
+                    let hi = (packed as i8) >> 4;
+                    out_grp[bi * 2] = T::from_finite_f32(f32::from(lo) * scale)?;
+                    out_grp[bi * 2 + 1] = T::from_finite_f32(f32::from(hi) * scale)?;
+                }
+            }
+            Ok(())
+        },
+    }
+}
+
+/// Fused single-pass MKKV wire -> optional per-head L1 RoPE rebase -> interleaved
+/// `[n_tokens, 2 * n_kv_heads * head_dim]` target buffer (`bf16` or `f32`).
+/// Eliminates separate `k_f32`/`v_f32` vectors, the copy in `pack_kv_for_prepare_kernel`,
+/// and the redundant finiteness scan.
+fn fused_dequant_pack_mkkv_layer<T: PackElem>(
+    layer: &MkkvLayer,
+    page_quant: KvQuantKind,
+    n_tokens: usize,
+    n_kv_heads: usize,
+    rope_plan: Option<&LayerRopePlan>,
+) -> Result<Vec<T>, MongrelKVError> {
+    let head_dim = usize::from(layer.head_dim);
+    let eff_quant = layer.effective_quant(page_quant);
+    let token_kv_elems = n_kv_heads
+        .checked_mul(head_dim)
+        .ok_or_else(|| MongrelKVError::Validation("KV element count overflow".to_string()))?;
+    let total_elems = n_tokens
+        .checked_mul(token_kv_elems)
+        .ok_or_else(|| MongrelKVError::Validation("KV tensor size overflow".to_string()))?;
+    let row_stride = token_kv_elems
+        .checked_mul(2)
+        .ok_or_else(|| MongrelKVError::Validation("KV row stride overflow".to_string()))?;
+    let total_packed = n_tokens
+        .checked_mul(row_stride)
+        .ok_or_else(|| MongrelKVError::Validation("packed KV size overflow".to_string()))?;
+
+    let (head_data_bytes, head_scale_bytes) = match eff_quant {
+        KvQuantKind::Bf16 => {
+            let exp_bytes = total_elems
+                .checked_mul(2)
+                .ok_or_else(|| MongrelKVError::Validation("MKKV bf16 size overflow".to_string()))?;
+            if layer.k_data.len() != exp_bytes
+                || layer.v_data.len() != exp_bytes
+                || !layer.k_scales_f16.is_empty()
+                || !layer.v_scales_f16.is_empty()
+            {
+                return Err(MongrelKVError::GeometryMismatch("MKKV bf16 buffer length mismatch".to_string()));
+            }
+            (head_dim * 2, 0usize)
+        },
+        KvQuantKind::Int8Group32 => {
+            if !head_dim.is_multiple_of(32) {
+                return Err(MongrelKVError::Validation("MKKV int8_g32 head_dim must be divisible by 32".to_string()));
+            }
+            let exp_scales = (total_elems / 32) * 2;
+            if layer.k_data.len() != total_elems
+                || layer.v_data.len() != total_elems
+                || layer.k_scales_f16.len() != exp_scales
+                || layer.v_scales_f16.len() != exp_scales
+            {
+                return Err(MongrelKVError::GeometryMismatch("MKKV int8_g32 buffer length mismatch".to_string()));
+            }
+            (head_dim, (head_dim / 32) * 2)
+        },
+        KvQuantKind::Int4Group32 => {
+            if !head_dim.is_multiple_of(32) {
+                return Err(MongrelKVError::Validation("MKKV int4_g32 head_dim must be divisible by 32".to_string()));
+            }
+            let exp_data = total_elems / 2;
+            let exp_scales = (total_elems / 32) * 2;
+            if layer.k_data.len() != exp_data
+                || layer.v_data.len() != exp_data
+                || layer.k_scales_f16.len() != exp_scales
+                || layer.v_scales_f16.len() != exp_scales
+            {
+                return Err(MongrelKVError::GeometryMismatch("MKKV int4_g32 buffer length mismatch".to_string()));
+            }
+            (head_dim / 2, (head_dim / 32) * 2)
+        },
+    };
+    let tok_data_bytes = n_kv_heads * head_data_bytes;
+    let tok_scale_bytes = n_kv_heads * head_scale_bytes;
+
+    let mut packed = vec![T::zero(); total_packed];
+    let process_token = |t: usize, row: &mut [T]| -> Result<(), MongrelKVError> {
+        let (k_dst, v_dst) = row.split_at_mut(token_kv_elems);
+        let d_off = t * tok_data_bytes;
+        let s_off = t * tok_scale_bytes;
+
+        if let Some(plan) = rope_plan {
+            let mut head_f32 = vec![0.0f32; head_dim];
+            for h in 0..n_kv_heads {
+                let hd_off = d_off + h * head_data_bytes;
+                let hs_off = s_off + h * head_scale_bytes;
+                dequant_mkkv_slice_into(
+                    &layer.k_data[hd_off..hd_off + head_data_bytes],
+                    &layer.k_scales_f16[hs_off..hs_off + head_scale_bytes],
+                    eff_quant,
+                    &mut head_f32,
+                )?;
+                plan.apply_head(&mut head_f32)?;
+                let out_head = &mut k_dst[h * head_dim..(h + 1) * head_dim];
+                for (&val, out) in head_f32.iter().zip(out_head.iter_mut()) {
+                    *out = T::from_finite_f32(val)?;
+                }
+            }
+        } else {
+            dequant_mkkv_slice_into(
+                &layer.k_data[d_off..d_off + tok_data_bytes],
+                &layer.k_scales_f16[s_off..s_off + tok_scale_bytes],
+                eff_quant,
+                k_dst,
+            )?;
+        }
+
+        dequant_mkkv_slice_into(
+            &layer.v_data[d_off..d_off + tok_data_bytes],
+            &layer.v_scales_f16[s_off..s_off + tok_scale_bytes],
+            eff_quant,
+            v_dst,
+        )
+    };
+
+    #[cfg(not(target_arch = "wasm32"))]
+    if n_tokens >= 32 {
+        packed.par_chunks_exact_mut(row_stride).enumerate().try_for_each(|(t, row)| process_token(t, row))?;
+        return Ok(packed);
+    }
+
+    for (t, row) in packed.chunks_exact_mut(row_stride).enumerate() {
+        process_token(t, row)?;
+    }
+    Ok(packed)
+}
+
+fn dequant_hybrid_slice_into<T: PackElem>(
+    bytes: &[u8],
+    is_q8_0: bool,
+    dst: &mut [T],
+) -> Result<(), MongrelKVError> {
+    if !is_q8_0 {
+        for (&chunk, out) in bytes.as_chunks::<2>().0.iter().zip(dst.iter_mut()) {
+            let bits = u16::from_le_bytes(chunk);
+            let v = f16_bits_to_f32_finite(bits)?;
+            *out = T::from_finite_f32(v)?;
+        }
+        return Ok(());
+    }
+    for (blk, out_grp) in bytes.as_chunks::<34>().0.iter().zip(dst.as_chunks_mut::<32>().0) {
+        let s_bits = u16::from_le_bytes([blk[0], blk[1]]);
+        let scale = f16_bits_to_f32_finite(s_bits)?;
+        for (&b, out) in blk[2..34].iter().zip(out_grp.iter_mut()) {
+            let q = b as i8;
+            *out = T::from_finite_f32(f32::from(q) * scale)?;
+        }
+    }
+    Ok(())
+}
+
+/// Fused single-pass hybrid (`MHSP`) wire KV (`F16` or `Q8_0`) -> interleaved
+/// `[n_tokens, 2 * n_kv_heads * head_dim]` target buffer (`bf16` or `f32`).
+fn fused_dequant_pack_hybrid_kv<T: PackElem>(
+    k_bytes: &[u8],
+    v_bytes: &[u8],
+    is_q8_0: bool,
+    n_tokens: u32,
+    n_kv_heads: u32,
+    head_dim: u32,
+) -> Result<Vec<T>, MongrelKVError> {
+    let n_tokens_usize = n_tokens as usize;
+    let token_kv_elems = (n_kv_heads as usize)
+        .checked_mul(head_dim as usize)
+        .ok_or_else(|| MongrelKVError::Validation("MHSP KV element count overflow".to_string()))?;
+    let total_elems = n_tokens_usize
+        .checked_mul(token_kv_elems)
+        .ok_or_else(|| MongrelKVError::Validation("MHSP KV tensor size overflow".to_string()))?;
+    let row_stride = token_kv_elems
+        .checked_mul(2)
+        .ok_or_else(|| MongrelKVError::Validation("MHSP KV row stride overflow".to_string()))?;
+    let total_packed = n_tokens_usize
+        .checked_mul(row_stride)
+        .ok_or_else(|| MongrelKVError::Validation("MHSP packed KV size overflow".to_string()))?;
+
+    if !is_q8_0 || token_kv_elems.is_multiple_of(32) {
+        let tok_bytes = if is_q8_0 {
+            (token_kv_elems / 32) * 34
+        } else {
+            token_kv_elems * 2
+        };
+        let exp_bytes = n_tokens_usize
+            .checked_mul(tok_bytes)
+            .ok_or_else(|| MongrelKVError::Validation("MHSP KV byte length overflow".to_string()))?;
+        if k_bytes.len() != exp_bytes || v_bytes.len() != exp_bytes {
+            return Err(MongrelKVError::GeometryMismatch(format!(
+                "MHSP KV byte length mismatch: K={}, V={}, expected {exp_bytes}",
+                k_bytes.len(),
+                v_bytes.len()
+            )));
+        }
+        let mut packed = vec![T::zero(); total_packed];
+        let process_token = |t: usize, row: &mut [T]| -> Result<(), MongrelKVError> {
+            let (k_dst, v_dst) = row.split_at_mut(token_kv_elems);
+            let off = t * tok_bytes;
+            dequant_hybrid_slice_into(&k_bytes[off..off + tok_bytes], is_q8_0, k_dst)?;
+            dequant_hybrid_slice_into(&v_bytes[off..off + tok_bytes], is_q8_0, v_dst)
+        };
+        #[cfg(not(target_arch = "wasm32"))]
+        if n_tokens_usize >= 32 {
+            packed.par_chunks_exact_mut(row_stride).enumerate().try_for_each(|(t, row)| process_token(t, row))?;
+            return Ok(packed);
+        }
+        for (t, row) in packed.chunks_exact_mut(row_stride).enumerate() {
+            process_token(t, row)?;
+        }
+        return Ok(packed);
+    }
+
+    // General fallback for synthetic Q8_0 geometries where a block straddles a token row.
+    if !total_elems.is_multiple_of(32) {
+        return Err(MongrelKVError::GeometryMismatch("MHSP Q8_0 element count not divisible by 32".to_string()));
+    }
+    let k_f32 = dequantize_hybrid_kv_to_f32(k_bytes, is_q8_0, n_tokens, n_kv_heads, head_dim, "MHSP QSA K")?;
+    let v_f32 = dequantize_hybrid_kv_to_f32(v_bytes, is_q8_0, n_tokens, n_kv_heads, head_dim, "MHSP QSA V")?;
+    let mut packed = vec![T::zero(); total_packed];
+    for t in 0..n_tokens_usize {
+        let (k_dst, v_dst) = packed[t * row_stride..(t + 1) * row_stride].split_at_mut(token_kv_elems);
+        for (&val, out) in k_f32[t * token_kv_elems..(t + 1) * token_kv_elems].iter().zip(k_dst.iter_mut()) {
+            *out = T::from_finite_f32(val)?;
+        }
+        for (&val, out) in v_f32[t * token_kv_elems..(t + 1) * token_kv_elems].iter().zip(v_dst.iter_mut()) {
+            *out = T::from_finite_f32(val)?;
+        }
+    }
+    Ok(packed)
+}
+
 /// Encode backend-agnostic passthrough KV quantization (`RoPEKind::None`,
 /// `has_queries = false`, `append_kv = true`, `norm = None`) into an
 /// [`AttentionState`] starting at `kv_token_offset`.
 ///
-/// Runs the exact backend-native sign-flip, Walsh-Hadamard transform, INT8
-/// symmetric quantization, `V_CODE_BIAS = 128`, and opaque layout packing on
-/// CPU, Metal, Vulkan, and WebGPU.
+/// Uses the target `AttentionPrepareKernel` dtype (`DataType::BF16` or
+/// `DataType::F32`), running the exact backend-native sign-flip, Walsh-Hadamard
+/// transform, INT8 symmetric quantization, `V_CODE_BIAS = 128`, and opaque
+/// layout packing on CPU, Metal, Vulkan, and WebGPU.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn encode_passthrough_kv_hydrate<B: Backend>(
     context: &B::Context,
     state: &mut AttentionState<B>,
-    packed_kv_f32: &[f32],
+    packed_kv: &StagedPackedKv,
     n_tokens: u32,
     kv_token_offset: u32,
     num_kv_heads: u32,
@@ -779,16 +1505,16 @@ pub(crate) fn encode_passthrough_kv_hydrate<B: Backend>(
     let expected = (n_tokens as usize)
         .checked_mul(row_stride as usize)
         .ok_or_else(|| MongrelKVError::Validation("packed KV length overflow".to_string()))?;
-    if packed_kv_f32.len() != expected {
+    if packed_kv.len() != expected {
         return Err(MongrelKVError::GeometryMismatch(format!(
             "packed KV length {} != expected {expected}",
-            packed_kv_f32.len()
+            packed_kv.len()
         )));
     }
 
     let prepare_kernel = <B::Kernels as Kernels<B>>::AttentionPrepareKernel::new(
         context,
-        DataType::F32,
+        packed_kv.data_type(),
         head_dim,
         RoPEKind::None,
         0,
@@ -820,10 +1546,12 @@ pub(crate) fn encode_passthrough_kv_hydrate<B: Backend>(
     let row_stride_usize = row_stride as usize;
     for chunk_start in (0..total_tokens).step_by(chunk_cap) {
         let chunk_len = (total_tokens - chunk_start).min(chunk_cap);
-        let slice = &packed_kv_f32[chunk_start * row_stride_usize..(chunk_start + chunk_len) * row_stride_usize];
-        let qkv_buf = command_buffer
-            .allocate_constant_from_slice(slice)
-            .map_err(|err| MongrelKVError::Backend(format!("failed to stage KV upload buffer: {err:?}")))?;
+        let elem_range = chunk_start * row_stride_usize..(chunk_start + chunk_len) * row_stride_usize;
+        let qkv_buf = match packed_kv {
+            StagedPackedKv::Bf16(v) => command_buffer.allocate_constant_from_slice(&v[elem_range]),
+            StagedPackedKv::F32(v) => command_buffer.allocate_constant_from_slice(&v[elem_range]),
+        }
+        .map_err(|err| MongrelKVError::Backend(format!("failed to stage KV upload buffer: {err:?}")))?;
         prepare_kernel.encode(
             &qkv_buf,
             None::<&mut B::ScratchBuffer>,
@@ -865,7 +1593,7 @@ struct StagedAttentionLayer {
     num_kv_heads: u32,
     head_dim: u32,
     layout: KVLayout,
-    packed_kv_f32: Vec<f32>,
+    packed_kv: StagedPackedKv,
 }
 
 struct StagedDeltaNetLayer {
@@ -1350,7 +2078,17 @@ fn stage_mkkv_hydration<B: Backend>(
 
     let layers = transformer.layers();
     let states = state.states();
-    let mut staged_attention = Vec::with_capacity(page.layers.len());
+    struct MkkvLayerJob<'a> {
+        layer_id: u32,
+        state_id: usize,
+        num_kv_heads: u32,
+        head_dim: u32,
+        layout: KVLayout,
+        target_dtype: DataType,
+        page_layer: &'a MkkvLayer,
+        rope_plan: Option<LayerRopePlan>,
+    }
+    let mut layer_jobs = Vec::with_capacity(page.layers.len());
     let mut skipped_swa = Vec::new();
     let mut matched_page_layers = BTreeSet::new();
 
@@ -1368,7 +2106,7 @@ fn stage_mkkv_hydration<B: Backend>(
         let mixer = layers[layer_idx].mixer.as_ref();
         let mixer_state = states[state_id].mixer.as_ref();
 
-        if let Some(page_layer) = page_layers.get(&layer_id) {
+        if let Some(&page_layer) = page_layers.get(&layer_id) {
             let Some(attention) = (mixer as &dyn Any).downcast_ref::<Attention<B>>() else {
                 return Err(MongrelKVError::GeometryMismatch(format!(
                     "MKKV page targets layer {layer_id}, which is not an Attention mixer"
@@ -1441,16 +2179,14 @@ fn stage_mkkv_hydration<B: Backend>(
 
             validate_delta_pos_rope(layer_id, page_layer.is_global, attention, verified, delta_pos)?;
 
-            let (mut k_f32, v_f32) =
-                dequantize_mkkv_layer_to_f32(page_layer, page.quant, page.n_tokens, page.n_kv_heads)?;
-            if delta_pos != 0 {
+            let rope_plan = if delta_pos != 0 {
                 let head_dim_usize = attention.head_dim() as usize;
                 if let Some(rope_base) = verified.rope_base {
                     let rope_dim = verified
                         .rope_dim
                         .or_else(|| attention.rope().map(|r| r.dim as usize))
                         .unwrap_or(head_dim_usize);
-                    let table = PartialRopeDeltaTable::new_with_options(
+                    Some(LayerRopePlan::Table(PartialRopeDeltaTable::new_with_options(
                         delta_pos,
                         head_dim_usize,
                         rope_dim,
@@ -1458,36 +2194,51 @@ fn stage_mkkv_hydration<B: Backend>(
                         verified.rope_style,
                         1.0,
                         None,
-                    )?;
-                    table.apply_batch_in_place(&mut k_f32)?;
+                    )?))
                 } else if let Some(rope) = attention.rope() {
-                    rebase_keys_with_inv_freqs(
+                    let inv_freqs = rope.inverse_frequencies_cpu();
+                    let eff_rope_dim = validate_inv_freq_rebase_params(
                         layer_id,
-                        &mut k_f32,
                         head_dim_usize,
                         rope.dim as usize,
                         verified.rope_dim,
-                        rope.inverse_frequencies_cpu(),
-                        delta_pos,
+                        inv_freqs.len(),
                         verified.rope_style,
                     )?;
+                    let n_pairs = eff_rope_dim / 2;
+                    let dp = delta_pos as f64;
+                    let mut cos_sin = Vec::with_capacity(n_pairs);
+                    for &freq in &inv_freqs[..n_pairs] {
+                        if !freq.is_finite() {
+                            return Err(MongrelKVError::Validation(
+                                "layer RoPE inverse frequency is non-finite".to_string(),
+                            ));
+                        }
+                        let (s, c) = (dp * f64::from(freq)).sin_cos();
+                        cos_sin.push((c, s));
+                    }
+                    Some(LayerRopePlan::InvFreqs {
+                        style: verified.rope_style,
+                        head_dim: head_dim_usize,
+                        n_pairs,
+                        cos_sin,
+                    })
+                } else {
+                    None
                 }
-            }
+            } else {
+                None
+            };
 
-            let packed_kv_f32 = pack_kv_for_prepare_kernel(
-                &k_f32,
-                &v_f32,
-                n_tokens as usize,
-                model_kv_heads as usize,
-                attention.head_dim() as usize,
-            )?;
-            staged_attention.push(StagedAttentionLayer {
+            layer_jobs.push(MkkvLayerJob {
                 layer_id,
                 state_id,
                 num_kv_heads: model_kv_heads,
                 head_dim: attention.head_dim(),
                 layout: attention.kv_layout(),
-                packed_kv_f32,
+                target_dtype: target_prepare_dtype(attention.data_type()),
+                page_layer,
+                rope_plan,
             });
             matched_page_layers.insert(layer_id);
         } else {
@@ -1558,6 +2309,40 @@ fn stage_mkkv_hydration<B: Backend>(
         }
     }
 
+    let build_layer = |job: MkkvLayerJob<'_>| -> Result<StagedAttentionLayer, MongrelKVError> {
+        let packed_kv = match job.target_dtype {
+            DataType::F32 => StagedPackedKv::F32(fused_dequant_pack_mkkv_layer::<f32>(
+                job.page_layer,
+                page.quant,
+                n_tokens as usize,
+                job.num_kv_heads as usize,
+                job.rope_plan.as_ref(),
+            )?),
+            _ => StagedPackedKv::Bf16(fused_dequant_pack_mkkv_layer::<bf16>(
+                job.page_layer,
+                page.quant,
+                n_tokens as usize,
+                job.num_kv_heads as usize,
+                job.rope_plan.as_ref(),
+            )?),
+        };
+        Ok(StagedAttentionLayer {
+            layer_id: job.layer_id,
+            state_id: job.state_id,
+            num_kv_heads: job.num_kv_heads,
+            head_dim: job.head_dim,
+            layout: job.layout,
+            packed_kv,
+        })
+    };
+
+    #[cfg(not(target_arch = "wasm32"))]
+    let staged_attention: Vec<StagedAttentionLayer> =
+        layer_jobs.into_par_iter().map(build_layer).collect::<Result<Vec<_>, _>>()?;
+    #[cfg(target_arch = "wasm32")]
+    let staged_attention: Vec<StagedAttentionLayer> =
+        layer_jobs.into_iter().map(build_layer).collect::<Result<Vec<_>, _>>()?;
+
     Ok(StagedHydration {
         pos_offset,
         n_tokens,
@@ -1611,8 +2396,24 @@ fn stage_mhsp_hydration<B: Backend>(
         }
     }
 
-    let mut staged_attention = Vec::new();
-    let mut staged_deltanet = Vec::new();
+    struct MhspAttnJob<'a> {
+        layer_id: u32,
+        state_id: usize,
+        layout: KVLayout,
+        target_dtype: DataType,
+        k_bytes: &'a [u8],
+        v_bytes: &'a [u8],
+    }
+    struct MhspDeltaNetJob<'a> {
+        layer_id: u32,
+        state_id: usize,
+        conv_taps_major: &'a [f32],
+        ssm_fp32: &'a [f32],
+        expected_conv_bytes: usize,
+        expected_ssm_bytes: usize,
+    }
+    let mut attn_jobs = Vec::new();
+    let mut deltanet_jobs = Vec::new();
     let mut seen_layers = BTreeSet::new();
     let mut seen_qsa = 0u32;
     let mut seen_gdn = 0u32;
@@ -1697,19 +2498,6 @@ fn stage_mhsp_hydration<B: Backend>(
                         expected_gdn_c,
                     )));
                 }
-                let conv_state_cd = transpose_mhsp_conv_state(conv_taps_major, conv_taps, expected_gdn_c as usize)?;
-                if std::mem::size_of_val(conv_state_cd.as_slice()) != delta_state.conv_state_bytes() {
-                    return Err(MongrelKVError::GeometryMismatch(format!(
-                        "DeltaNet layer {} conv_state byte size mismatch",
-                        row.layer_id
-                    )));
-                }
-                if ssm_fp32.iter().any(|x| !x.is_finite()) {
-                    return Err(MongrelKVError::Validation(format!(
-                        "MHSP GDN layer {} recurrent state contains non-finite FP32 value",
-                        row.layer_id
-                    )));
-                }
                 if std::mem::size_of_val(ssm_fp32.as_slice()) != delta_state.ssm_state_bytes() {
                     return Err(MongrelKVError::GeometryMismatch(format!(
                         "DeltaNet layer {} ssm_state byte size mismatch: page={} bytes, state={} bytes",
@@ -1718,11 +2506,13 @@ fn stage_mhsp_hydration<B: Backend>(
                         delta_state.ssm_state_bytes(),
                     )));
                 }
-                staged_deltanet.push(StagedDeltaNetLayer {
+                deltanet_jobs.push(MhspDeltaNetJob {
                     layer_id: layer_id_u32,
                     state_id,
-                    conv_state_cd,
-                    ssm_state_nv_dv_dk: ssm_fp32.clone(),
+                    conv_taps_major: conv_taps_major.as_slice(),
+                    ssm_fp32: ssm_fp32.as_slice(),
+                    expected_conv_bytes: delta_state.conv_state_bytes(),
+                    expected_ssm_bytes: delta_state.ssm_state_bytes(),
                 });
                 seen_gdn += 1;
             },
@@ -1797,37 +2587,13 @@ fn stage_mhsp_hydration<B: Backend>(
                         actual_context_length: cache.context_length(),
                     });
                 }
-                let is_q8_0 = page.header.kv_type.is_q8_0();
-                let k_f32 = dequantize_hybrid_kv_to_f32(
-                    k_bytes,
-                    is_q8_0,
-                    n_tokens,
-                    page.header.n_kv_heads,
-                    page.header.head_dim,
-                    "MHSP QSA K",
-                )?;
-                let v_f32 = dequantize_hybrid_kv_to_f32(
-                    v_bytes,
-                    is_q8_0,
-                    n_tokens,
-                    page.header.n_kv_heads,
-                    page.header.head_dim,
-                    "MHSP QSA V",
-                )?;
-                let packed_kv_f32 = pack_kv_for_prepare_kernel(
-                    &k_f32,
-                    &v_f32,
-                    n_tokens as usize,
-                    page.header.n_kv_heads as usize,
-                    page.header.head_dim as usize,
-                )?;
-                staged_attention.push(StagedAttentionLayer {
+                attn_jobs.push(MhspAttnJob {
                     layer_id: layer_id_u32,
                     state_id,
-                    num_kv_heads: page.header.n_kv_heads,
-                    head_dim: page.header.head_dim,
                     layout: attention.kv_layout(),
-                    packed_kv_f32,
+                    target_dtype: target_prepare_dtype(attention.data_type()),
+                    k_bytes: k_bytes.as_slice(),
+                    v_bytes: v_bytes.as_slice(),
                 });
                 seen_qsa += 1;
             },
@@ -1849,6 +2615,73 @@ fn stage_mhsp_hydration<B: Backend>(
             page.header.n_gdn
         )));
     }
+
+    let is_q8_0 = page.header.kv_type.is_q8_0();
+    let n_kv_heads = page.header.n_kv_heads;
+    let head_dim = page.header.head_dim;
+    let build_attn = |job: MhspAttnJob<'_>| -> Result<StagedAttentionLayer, MongrelKVError> {
+        let packed_kv = match job.target_dtype {
+            DataType::F32 => StagedPackedKv::F32(fused_dequant_pack_hybrid_kv::<f32>(
+                job.k_bytes,
+                job.v_bytes,
+                is_q8_0,
+                n_tokens,
+                n_kv_heads,
+                head_dim,
+            )?),
+            _ => StagedPackedKv::Bf16(fused_dequant_pack_hybrid_kv::<bf16>(
+                job.k_bytes,
+                job.v_bytes,
+                is_q8_0,
+                n_tokens,
+                n_kv_heads,
+                head_dim,
+            )?),
+        };
+        Ok(StagedAttentionLayer {
+            layer_id: job.layer_id,
+            state_id: job.state_id,
+            num_kv_heads: n_kv_heads,
+            head_dim,
+            layout: job.layout,
+            packed_kv,
+        })
+    };
+    let build_deltanet = |job: MhspDeltaNetJob<'_>| -> Result<StagedDeltaNetLayer, MongrelKVError> {
+        let conv_state_cd = transpose_mhsp_conv_state(job.conv_taps_major, conv_taps, expected_gdn_c as usize)?;
+        if std::mem::size_of_val(conv_state_cd.as_slice()) != job.expected_conv_bytes {
+            return Err(MongrelKVError::GeometryMismatch(format!(
+                "DeltaNet layer {} conv_state byte size mismatch",
+                job.layer_id
+            )));
+        }
+        if job.ssm_fp32.iter().any(|x| !x.is_finite()) {
+            return Err(MongrelKVError::Validation(format!(
+                "MHSP GDN layer {} recurrent state contains non-finite FP32 value",
+                job.layer_id
+            )));
+        }
+        debug_assert_eq!(std::mem::size_of_val(job.ssm_fp32), job.expected_ssm_bytes);
+        Ok(StagedDeltaNetLayer {
+            layer_id: job.layer_id,
+            state_id: job.state_id,
+            conv_state_cd,
+            ssm_state_nv_dv_dk: job.ssm_fp32.to_vec(),
+        })
+    };
+
+    #[cfg(not(target_arch = "wasm32"))]
+    let (staged_attention, staged_deltanet) = rayon::join(
+        || attn_jobs.into_par_iter().map(build_attn).collect::<Result<Vec<_>, _>>(),
+        || deltanet_jobs.into_par_iter().map(build_deltanet).collect::<Result<Vec<_>, _>>(),
+    );
+    #[cfg(not(target_arch = "wasm32"))]
+    let (staged_attention, staged_deltanet) = (staged_attention?, staged_deltanet?);
+
+    #[cfg(target_arch = "wasm32")]
+    let staged_attention = attn_jobs.into_iter().map(build_attn).collect::<Result<Vec<_>, _>>()?;
+    #[cfg(target_arch = "wasm32")]
+    let staged_deltanet = deltanet_jobs.into_iter().map(build_deltanet).collect::<Result<Vec<_>, _>>()?;
 
     Ok(StagedHydration {
         pos_offset: 0,
@@ -1894,7 +2727,7 @@ async fn commit_staged_hydration<B: Backend>(
         encode_passthrough_kv_hydrate(
             context,
             attn_state,
-            &layer.packed_kv_f32,
+            &layer.packed_kv,
             staged.n_tokens,
             staged.pos_offset,
             layer.num_kv_heads,
