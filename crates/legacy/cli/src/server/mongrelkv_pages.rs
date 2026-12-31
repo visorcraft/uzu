@@ -148,7 +148,9 @@ impl MongrelKVPageStore {
             ));
         }
         let (fmt_label, n_tokens, n_layers) = match &verified.payload {
-            VerifiedMongrelKVPayload::Mkkv(page) => ("mkkv", page.n_tokens, page.layers.len()),
+            VerifiedMongrelKVPayload::Mkkv(page) | VerifiedMongrelKVPayload::MkkvGenericGlobal(page) => {
+                ("mkkv", page.n_tokens, page.layers.len())
+            },
             VerifiedMongrelKVPayload::Mhsp(page) => ("mhsp", page.envelope.n_pos, page.layers.len()),
         };
         let sha = verified.page_sha256.clone();

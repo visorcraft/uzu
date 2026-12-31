@@ -2949,3 +2949,93 @@ fn test_verify_cached_page_zero_copy_arc_and_policy_enforcement() {
         Err(MongrelKVError::Security(_))
     ));
 }
+
+#[uzu_test]
+fn gemma4_30l_60l_e2b_scope8_generic_global_and_cache_rebind() {
+    fn build_scope8_bf16(
+        ver: u16,
+        nkv: u16,
+        ntok: u32,
+        lids: &[u16],
+        hd: u16,
+        v1_is_glob: u8,
+    ) -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend_from_slice(b"MKKV");
+        out.extend_from_slice(&ver.to_le_bytes());
+        out.push(8u8);
+        out.push(if ver == 1 { 0u8 } else { 0xFFu8 });
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&nkv.to_le_bytes());
+        out.extend_from_slice(&ntok.to_le_bytes());
+        out.extend_from_slice(&(lids.len() as u16).to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        let dlen = ntok * u32::from(nkv) * u32::from(hd) * 2;
+        for &lid in lids {
+            out.extend_from_slice(&lid.to_le_bytes());
+            out.extend_from_slice(&hd.to_le_bytes());
+            if ver == 1 {
+                out.push(v1_is_glob);
+                out.push(0u8);
+            } else {
+                out.push(1u8);
+                out.push(0u8);
+                out.push(0u8);
+                out.push(0u8);
+            }
+            out.extend_from_slice(&dlen.to_le_bytes());
+            out.extend_from_slice(&dlen.to_le_bytes());
+            out.extend_from_slice(&0u32.to_le_bytes());
+            out.extend_from_slice(&0u32.to_le_bytes());
+            for _ in 0..dlen {
+                out.extend_from_slice(&0x3F80u16.to_le_bytes());
+            }
+        }
+        out
+    }
+
+    let cfg = MongrelKVConfig::default();
+    let mut strict_bolt = MongrelKVConfig::default();
+    strict_bolt.strict_bolt_geometry = true;
+
+    for (ver, nkv, lids) in [
+        (2u16, 2u16, vec![5u16, 11, 17, 23, 29]),
+        (1u16, 4u16, vec![5u16, 11, 17, 23, 29, 35, 41, 47, 53, 59]),
+        (2u16, 1u16, vec![4u16, 9, 14]),
+    ] {
+        let wire = build_scope8_bf16(ver, nkv, 4, &lids, 64, 1);
+        let req = MongrelKVRequest {
+            pos_offset: 8,
+            ..MongrelKVRequest::default()
+        };
+        let (cached, crc) = verify_page_bytes_for_cache(&wire, &req, &cfg).expect("scope_id=8 must verify");
+        assert!(matches!(cached.payload, VerifiedMongrelKVPayload::MkkvGenericGlobal(_)));
+        let cached_arc = Arc::new(cached);
+        let rebound = verify_cached_page(&cached_arc, crc, &req, &cfg).expect("cached rebind must succeed");
+        assert_eq!(rebound.n_tokens, 4);
+        assert!(
+            verify_cached_page(&cached_arc, crc, &req, &strict_bolt).is_err(),
+            "strict_bolt_geometry must reject cached scope_id=8"
+        );
+        assert!(
+            super::verify_page_bytes(&wire, None, None, &req, &strict_bolt).is_err(),
+            "strict_bolt_geometry must reject scope_id=8"
+        );
+        let mut bad_man = MemoryPageManifest::default();
+        bad_man.layer_set = vec![5, 11];
+        assert!(
+            super::verify_page_bytes(&wire, Some(bad_man), None, &req, &cfg).is_err(),
+            "manifest layer_set mismatch must fail closed on scope_id=8"
+        );
+    }
+
+    for bad in [
+        build_scope8_bf16(2, 2, 1, &[11, 5], 64, 1),
+        build_scope8_bf16(2, 2, 1, &[5, 5], 64, 1),
+        build_scope8_bf16(1, 2, 1, &[5, 11], 64, 0),
+        build_scope8_bf16(2, 2, 1, &[], 64, 1),
+        build_scope8_bf16(2, 1, 1, &(0u16..65).collect::<Vec<_>>(), 32, 1),
+    ] {
+        assert!(super::verify_page_bytes(&bad, None, None, &MongrelKVRequest::default(), &cfg).is_err());
+    }
+}
