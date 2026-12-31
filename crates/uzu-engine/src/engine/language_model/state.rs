@@ -46,6 +46,25 @@ impl<B: Backend> LanguageModelState<B> {
         &mut self.transformer_state
     }
 
+    pub(crate) fn truncate_tokens_to(
+        &mut self,
+        target_len: usize,
+    ) {
+        if self.tokens.len() > target_len {
+            self.tokens.truncate(target_len);
+        }
+    }
+
+    pub(crate) fn apply_pure_gqa_rewind(
+        &mut self,
+        target_len: u32,
+    ) {
+        let keep_tokens = target_len.saturating_sub(self.mongrelkv_hydrated_tokens) as usize;
+        self.truncate_tokens_to(keep_tokens);
+        self.mongrelkv_hydrated_tokens = self.mongrelkv_hydrated_tokens.min(target_len);
+        self.speculator_state = None;
+    }
+
     pub(crate) fn mark_mongrelkv_hydrated(
         &mut self,
         isolation_salt: String,

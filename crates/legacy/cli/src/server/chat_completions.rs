@@ -29,8 +29,8 @@ use uzu::{
     },
 };
 use uzu_engine::mongrelkv::{
-    MongrelKVConfig, MongrelKVError, MongrelKVRequest, VerifiedMongrelKVPage, load_and_verify_page, parse_rope_style,
-    standard_prefix_cache_salt, verify_cached_page,
+    MongrelKVAdmissionCache, MongrelKVConfig, MongrelKVError, MongrelKVRequest, VerifiedMongrelKVPage,
+    VerifiedMongrelKVPayload, load_and_verify_page, parse_rope_style, standard_prefix_cache_salt, verify_cached_page,
 };
 
 use crate::{
@@ -56,6 +56,7 @@ pub struct ChatState {
     pub mongrel_kv_config: Arc<MongrelKVConfig>,
     pub mongrel_kv_validator: Option<MongrelKVValidator>,
     pub mongrel_kv_page_store: Arc<MongrelKVPageStore>,
+    pub mongrel_kv_admission_cache: Arc<MongrelKVAdmissionCache>,
 }
 
 #[derive(Deserialize, Clone)]
@@ -430,11 +431,22 @@ pub(crate) fn parse_and_verify_mongrel_kv(
     parse_and_verify_mongrel_kv_with_store(raw, messages, config, None)
 }
 
+#[cfg(test)]
 pub(crate) fn parse_and_verify_mongrel_kv_with_store(
     raw: &serde_json::Value,
     messages: &[OaiMessage],
     config: &MongrelKVConfig,
     page_store: Option<&MongrelKVPageStore>,
+) -> Result<Arc<VerifiedMongrelKVPage>, MongrelKVRequestError> {
+    parse_and_verify_mongrel_kv_with_caches(raw, messages, config, page_store, None)
+}
+
+pub(crate) fn parse_and_verify_mongrel_kv_with_caches(
+    raw: &serde_json::Value,
+    messages: &[OaiMessage],
+    config: &MongrelKVConfig,
+    page_store: Option<&MongrelKVPageStore>,
+    admission_cache: Option<&MongrelKVAdmissionCache>,
 ) -> Result<Arc<VerifiedMongrelKVPage>, MongrelKVRequestError> {
     if !config.is_enabled() {
         return Err(MongrelKVRequestError {
@@ -546,7 +558,10 @@ pub(crate) fn parse_and_verify_mongrel_kv_with_store(
         rope_dim: parsed.rope_dim,
         rope_style,
     };
-    load_and_verify_page(&request, config).map(Arc::new).map_err(map_mk_error)
+    match admission_cache {
+        Some(cache) => cache.load_and_verify_page_cached(&request, config).map_err(map_mk_error),
+        None => load_and_verify_page(&request, config).map(Arc::new).map_err(map_mk_error),
+    }
 }
 
 pub(crate) fn request_isolation_salt(
@@ -1277,6 +1292,17 @@ async fn prepare_input(
         if !current.is_empty() && messages.len() > current.len() && messages_have_prefix(&messages, &current) {
             return Ok(messages.split_off(current.len()));
         }
+        if let Some(ref page) = verified_page
+            && matches!(
+                page.payload,
+                VerifiedMongrelKVPayload::Mkkv(_) | VerifiedMongrelKVPayload::MkkvGenericGlobal(_)
+            )
+        {
+            let prefix_len = page.pos_offset.saturating_add(page.n_tokens);
+            if session.rewind_to_mongrelkv_prefix(prefix_len).await? {
+                return Ok(messages);
+            }
+        }
     }
 
     session.reset().await?;
@@ -1828,11 +1854,12 @@ pub async fn handle_chat_completions(
                 log.fail(&detail);
                 return invalid_request_response("mongrel_kv", "unsupported_mongrel_kv_multimodal", detail);
             }
-            match parse_and_verify_mongrel_kv_with_store(
+            match parse_and_verify_mongrel_kv_with_caches(
                 raw,
                 &request.messages,
                 &chat.mongrel_kv_config,
                 Some(&chat.mongrel_kv_page_store),
+                Some(&chat.mongrel_kv_admission_cache),
             ) {
                 Ok(page) => {
                     let Some(validator) = chat.mongrel_kv_validator.as_ref() else {

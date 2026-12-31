@@ -320,6 +320,20 @@ impl<B: Backend> ChatTokenBackendInstance for UzuChatTokenBackendInstance<B> {
                 .map_err(|err| ShojiBackendError::from(err.to_string()))
         })
     }
+
+    fn rewind_pure_gqa(
+        &self,
+        state: &mut dyn State,
+        target_len: u32,
+    ) -> Result<bool, ShojiBackendError> {
+        let state = (state as &mut dyn Any)
+            .downcast_mut::<UzuChatTokenBackendInstanceState<B>>()
+            .ok_or_else(|| ShojiBackendError::from("invalid uzu chat token backend state"))?;
+        let model_state = state.value.get_mut();
+        self.model
+            .rewind_pure_gqa_state(model_state, target_len)
+            .map_err(|err| ShojiBackendError::from(err.to_string()))
+    }
 }
 
 struct UzuChatTokenStream<S> {

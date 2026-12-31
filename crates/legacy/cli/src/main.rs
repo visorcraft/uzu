@@ -83,6 +83,11 @@ enum Commands {
         /// Require `is_oscar_rv_folded` in the page manifest base fingerprint to match this boolean.
         #[arg(long = "mongrel-kv-oscar-rv-folded", value_name = "BOOL")]
         mongrel_kv_oscar_rv_folded: Option<bool>,
+        /// Opt-in immutable path cache for disk-backed MongrelKV pages (default: false, TOCTOU-safe).
+        /// Only enable when page files at a given path are content-immutable; per-request security
+        /// and temporal bounds are still re-verified on every hit.
+        #[arg(long = "mongrel-kv-immutable-cache", default_value_t = false)]
+        mongrel_kv_immutable_cache: bool,
     },
     Storage {
         #[arg(long, value_enum, default_value_t = storage::DownloadManagerCliType::default())]
@@ -128,6 +133,7 @@ async fn run(cli: Cli) -> Result<()> {
             mongrel_kv_hmac_key_hex,
             mongrel_kv_hmac_key_file,
             mongrel_kv_oscar_rv_folded,
+            mongrel_kv_immutable_cache,
         }) => {
             let env_hmac_hex = std::env::var("MONGREL_KV_HMAC_KEY_HEX").ok().filter(|v| !v.trim().is_empty());
             let mongrel_kv_config = build_mongrel_kv_config(
@@ -140,6 +146,7 @@ async fn run(cli: Cli) -> Result<()> {
                 mongrel_kv_hmac_key_file,
                 env_hmac_hex,
                 mongrel_kv_oscar_rv_folded,
+                mongrel_kv_immutable_cache,
             )?;
             server::run_server(
                 model,
@@ -189,6 +196,7 @@ fn build_mongrel_kv_config(
     mongrel_kv_hmac_key_file: Option<PathBuf>,
     env_hmac_key_hex: Option<String>,
     mongrel_kv_oscar_rv_folded: Option<bool>,
+    mongrel_kv_immutable_cache: bool,
 ) -> Result<MongrelKVConfig> {
     let any_policy_flag = mongrel_kv_require_manifest
         || mongrel_kv_require_checksum
@@ -196,7 +204,8 @@ fn build_mongrel_kv_config(
         || mongrel_kv_base_fingerprint.is_some()
         || mongrel_kv_hmac_key_hex.is_some()
         || mongrel_kv_hmac_key_file.is_some()
-        || mongrel_kv_oscar_rv_folded.is_some();
+        || mongrel_kv_oscar_rv_folded.is_some()
+        || mongrel_kv_immutable_cache;
 
     if enable_mongrel_kv_dir.is_empty() {
         if any_policy_flag {
@@ -213,6 +222,7 @@ fn build_mongrel_kv_config(
 
     let mut mongrel_kv_config = MongrelKVConfig {
         allowed_page_dirs: enable_mongrel_kv_dir,
+        immutable_page_cache: mongrel_kv_immutable_cache,
         ..MongrelKVConfig::default()
     };
     mongrel_kv_config.security_policy.require_manifest = mongrel_kv_require_manifest;
@@ -280,7 +290,7 @@ mod mongrel_kv_cli_tests {
 
     #[test]
     fn policy_flags_without_allowlist_fail_closed() {
-        let err = build_mongrel_kv_config(vec![], true, false, None, None, None, None, None, None).unwrap_err();
+        let err = build_mongrel_kv_config(vec![], true, false, None, None, None, None, None, None, false).unwrap_err();
         assert!(err.to_string().contains("--enable-mongrel-kv-dir"), "unexpected err: {err}");
     }
 
@@ -298,6 +308,7 @@ mod mongrel_kv_cli_tests {
             None,
             None,
             None,
+            false,
         )
         .unwrap_err();
         assert!(err.to_string().contains("does not exist"), "unexpected err: {err}");
@@ -318,12 +329,14 @@ mod mongrel_kv_cli_tests {
             Some(key_file),
             None,
             None,
+            false,
         )
         .unwrap();
         assert_eq!(
             cfg.security_policy.manifest_hmac_key.as_deref(),
             Some(&[0xde, 0xad, 0xbe, 0xef, 0x01, 0x02, 0x03, 0x04][..])
         );
+        assert!(!cfg.immutable_page_cache);
     }
 
     #[test]
@@ -349,6 +362,7 @@ mod mongrel_kv_cli_tests {
             None,
             None,
             Some(false),
+            false,
         )
         .unwrap_err();
         assert!(err.to_string().contains("conflicts with"), "unexpected err: {err}");
@@ -363,8 +377,10 @@ mod mongrel_kv_cli_tests {
             None,
             None,
             Some(true),
+            true,
         )
         .unwrap();
         assert_eq!(ok.security_policy.expected_is_oscar_rv_folded, Some(true));
+        assert!(ok.immutable_page_cache);
     }
 }

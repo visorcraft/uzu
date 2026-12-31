@@ -97,6 +97,35 @@ impl<B: Backend> DeltaNetState<B> {
     pub(crate) fn mark_hydrated(&mut self) {
         self.is_empty = false;
     }
+
+    pub(crate) fn encode_copy_from_gpu_cache(
+        &mut self,
+        cached_conv: &B::GlobalGpuBuffer,
+        cached_ssm: &B::GlobalGpuBuffer,
+        command_buffer: &mut B::Encoder,
+    ) {
+        command_buffer.encode_copy(cached_conv, &mut self.conv_state);
+        command_buffer.encode_copy(cached_ssm, &mut self.ssm_state);
+    }
+
+    pub(crate) fn encode_copy_to_gpu_cache(
+        &self,
+        dst_conv: &mut B::GlobalGpuBuffer,
+        dst_ssm: &mut B::GlobalGpuBuffer,
+        command_buffer: &mut B::Encoder,
+    ) {
+        command_buffer.encode_copy(&self.conv_state, dst_conv);
+        command_buffer.encode_copy(&self.ssm_state, dst_ssm);
+    }
+
+    pub(crate) fn encode_scrub_zero(
+        &mut self,
+        command_buffer: &mut B::Encoder,
+    ) {
+        command_buffer.encode_fill(&mut self.conv_state, 0);
+        command_buffer.encode_fill(&mut self.ssm_state, 0);
+        self.is_empty = true;
+    }
 }
 
 impl<B: Backend> MixerState<B> for DeltaNetState<B> {

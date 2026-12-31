@@ -9,7 +9,7 @@ use uzu::{
     storage::DownloadPhase,
     types::{basic::SamplingSeed, model::ModelSpecialization, session::chat::ChatConfig},
 };
-use uzu_engine::mongrelkv::MongrelKVConfig;
+use uzu_engine::mongrelkv::{MongrelKVAdmissionCache, MongrelKVConfig};
 
 use crate::{
     common::thinking::ThinkingSupport,
@@ -112,6 +112,7 @@ pub async fn run_server(
             mongrel_kv_config: Arc::new(mongrel_kv_config),
             mongrel_kv_validator,
             mongrel_kv_page_store: Arc::new(MongrelKVPageStore::new()),
+            mongrel_kv_admission_cache: Arc::new(MongrelKVAdmissionCache::new()),
         };
         let rocket = rocket
             .manage(state)

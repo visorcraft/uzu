@@ -334,6 +334,13 @@ impl<B: Backend> TransformerState<B> {
         Some(())
     }
 
+    pub(crate) fn set_context_length(
+        &mut self,
+        length: u32,
+    ) {
+        self.context_length = length;
+    }
+
     pub fn prepare(
         &mut self,
         context_length: u32,

@@ -84,6 +84,22 @@ impl KVCacheState {
         Some(())
     }
 
+    pub(crate) fn rewind_pure_gqa_to(
+        &mut self,
+        target_len: u32,
+    ) -> bool {
+        if self.ring_capacity.is_some()
+            || self.unpopulated_prefix_len != 0
+            || self.context_length != self.rope_position
+            || target_len > self.context_length
+        {
+            return false;
+        }
+        self.context_length = target_len;
+        self.rope_position = target_len;
+        true
+    }
+
     pub fn prefix_len(self) -> u32 {
         self.required_prefix_len(self.context_length)
     }
@@ -216,6 +232,18 @@ impl<B: Backend> AttentionState<B> {
         length: u32,
     ) -> Option<()> {
         self.cache.clear_expired_and_advance_unpopulated(length)
+    }
+
+    /// Rewinds a global non-SWA, non-indexer, non-stacked-conv `AttentionState` back to
+    /// `target_len <= context_length()` without modifying `[0..target_len)` KV contents.
+    pub(crate) fn rewind_pure_gqa_to(
+        &mut self,
+        target_len: u32,
+    ) -> bool {
+        if self.has_indexer() || self.has_stacked_conv() {
+            return false;
+        }
+        self.cache.rewind_pure_gqa_to(target_len)
     }
 
     pub(crate) fn has_indexer(&self) -> bool {

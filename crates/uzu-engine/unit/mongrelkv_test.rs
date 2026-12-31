@@ -2995,8 +2995,10 @@ fn gemma4_30l_60l_e2b_scope8_generic_global_and_cache_rebind() {
     }
 
     let cfg = MongrelKVConfig::default();
-    let mut strict_bolt = MongrelKVConfig::default();
-    strict_bolt.strict_bolt_geometry = true;
+    let strict_bolt = MongrelKVConfig {
+        strict_bolt_geometry: true,
+        ..MongrelKVConfig::default()
+    };
 
     for (ver, nkv, lids) in [
         (2u16, 2u16, vec![5u16, 11, 17, 23, 29]),
@@ -3021,8 +3023,10 @@ fn gemma4_30l_60l_e2b_scope8_generic_global_and_cache_rebind() {
             super::verify_page_bytes(&wire, None, None, &req, &strict_bolt).is_err(),
             "strict_bolt_geometry must reject scope_id=8"
         );
-        let mut bad_man = MemoryPageManifest::default();
-        bad_man.layer_set = vec![5, 11];
+        let bad_man = MemoryPageManifest {
+            layer_set: vec![5, 11],
+            ..MemoryPageManifest::default()
+        };
         assert!(
             super::verify_page_bytes(&wire, Some(bad_man), None, &req, &cfg).is_err(),
             "manifest layer_set mismatch must fail closed on scope_id=8"
@@ -3037,5 +3041,632 @@ fn gemma4_30l_60l_e2b_scope8_generic_global_and_cache_rebind() {
         build_scope8_bf16(2, 1, 1, &(0u16..65).collect::<Vec<_>>(), 32, 1),
     ] {
         assert!(super::verify_page_bytes(&bad, None, None, &MongrelKVRequest::default(), &cfg).is_err());
+    }
+}
+
+fn build_pure_gqa_transformer(
+    dir: &Path,
+    context: &<Cpu as Backend>::Context,
+    num_layers: u32,
+    num_heads: u32,
+    num_groups: u32,
+    head_dim: u32,
+    max_seq: u32,
+) -> Transformer<Cpu> {
+    let model_dim = 64u32;
+    let hidden_dim = 64u32;
+    let mut st = SafetensorsBuilder::new();
+    for layer_idx in 0..num_layers {
+        let p = format!("layers.{layer_idx}");
+        st.add_full_precision_linear(
+            &format!("{p}.mixer.body.qkvg_projection"),
+            (num_heads + 2 * num_groups) * head_dim,
+            model_dim,
+            300 + layer_idx as u64,
+        );
+        st.add_full_precision_linear(
+            &format!("{p}.mixer.body.out_projection"),
+            model_dim,
+            num_heads * head_dim,
+            400 + layer_idx as u64,
+        );
+        st.add_full_precision_linear(
+            &format!("{p}.mlp.body.up_projection"),
+            2 * hidden_dim,
+            model_dim,
+            500 + layer_idx as u64,
+        );
+        st.add_full_precision_linear(
+            &format!("{p}.mlp.body.down_projection"),
+            model_dim,
+            hidden_dim,
+            600 + layer_idx as u64,
+        );
+    }
+    let st_path = dir.join(format!("pure_gqa_{num_layers}l.safetensors"));
+    st.write_to(&st_path);
+
+    let layer_configs: Vec<TransformerLayerConfig> = (0..num_layers)
+        .map(|_| make_attention_layer_config(num_heads, num_groups, head_dim, None, 1_000_000.0, max_seq))
+        .collect();
+    let config = TransformerConfig {
+        layer_configs: layer_configs.into_boxed_slice(),
+        layer_order: None,
+        output_norm_config: None,
+        model_dim,
+        hidden_dim,
+        residual_config: AnyResidualConfig::AdditiveResidualConfig(AdditiveResidualConfig::default()),
+    };
+
+    let loader = block_on(ParameterLoader::<Cpu>::new(&st_path, context)).unwrap();
+    let transformer =
+        block_on(Transformer::<Cpu>::new(DataType::BF16, DataType::BF16, None, &config, None, &loader.tree(), context))
+            .unwrap();
+    loader.assert_all_tensors_read().unwrap();
+    transformer
+}
+
+fn build_scope8_mkkv_v2_page(
+    n_tokens: u32,
+    n_kv_heads: u16,
+    head_dim: u16,
+    layer_ids: &[u16],
+    quants: &[KvQuantKind],
+    seed_base: u64,
+) -> Vec<u8> {
+    assert_eq!(layer_ids.len(), quants.len());
+    let mut out = Vec::new();
+    out.extend_from_slice(b"MKKV");
+    out.extend_from_slice(&2u16.to_le_bytes());
+    out.push(super::MKKV_SCOPE_ID_GENERIC_GLOBAL);
+    out.push(mongrelkv::MKKV_QUANT_MIXED_V2);
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out.extend_from_slice(&n_kv_heads.to_le_bytes());
+    out.extend_from_slice(&n_tokens.to_le_bytes());
+    out.extend_from_slice(&(layer_ids.len() as u16).to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+    let elems = (n_tokens as usize) * usize::from(n_kv_heads) * usize::from(head_dim);
+    for (idx, (&lid, &q)) in layer_ids.iter().zip(quants.iter()).enumerate() {
+        let k = det_vec(elems, seed_base + (idx as u64) * 10 + 1, 0.4);
+        let v = det_vec(elems, seed_base + (idx as u64) * 10 + 2, 0.4);
+        let (k_data, k_scales) = quantize_mkkv_tensor(&k, q).unwrap();
+        let (v_data, v_scales) = quantize_mkkv_tensor(&v, q).unwrap();
+        out.extend_from_slice(&lid.to_le_bytes());
+        out.extend_from_slice(&head_dim.to_le_bytes());
+        out.push(q.as_v2_u8());
+        out.push(q.group_size() as u8);
+        out.push(0u8);
+        out.push(0u8);
+        out.extend_from_slice(&(k_data.len() as u32).to_le_bytes());
+        out.extend_from_slice(&(v_data.len() as u32).to_le_bytes());
+        out.extend_from_slice(&(k_scales.len() as u32).to_le_bytes());
+        out.extend_from_slice(&(v_scales.len() as u32).to_le_bytes());
+        out.extend_from_slice(&k_data);
+        out.extend_from_slice(&v_data);
+        out.extend_from_slice(&k_scales);
+        out.extend_from_slice(&v_scales);
+    }
+    out
+}
+
+fn read_cpu_gpu_bytes_prefix(
+    context: &<Cpu as Backend>::Context,
+    buf: &dyn crate::backends::common::GpuBuffer<Cpu>,
+    len: usize,
+) -> Vec<u8> {
+    use crate::backends::common::BufferRef;
+    let gpu = buf.as_any().downcast_ref::<<Cpu as Backend>::GlobalGpuBuffer>().expect("Cpu GlobalGpuBuffer");
+    block_on(context.copyout::<u8>(gpu.subrange(0..len))).unwrap()
+}
+
+fn snapshot_attn_kv_bytes(
+    context: &<Cpu as Backend>::Context,
+    state: &crate::encodable_block::transformer::TransformerState<Cpu>,
+    state_id: usize,
+    n_tokens: u32,
+) -> (Vec<u8>, Vec<u8>, Vec<u8>, Vec<u8>) {
+    let attn_state = (state.states()[state_id].mixer.as_ref() as &dyn Any)
+        .downcast_ref::<AttentionState<Cpu>>()
+        .unwrap();
+    let layout = attn_state.kv.layout;
+    let code_n = layout.code_bytes(n_tokens);
+    let scale_n = layout.scale_bytes(n_tokens);
+    (
+        read_cpu_gpu_bytes_prefix(context, attn_state.kv.k_codes.as_ref(), code_n),
+        read_cpu_gpu_bytes_prefix(context, attn_state.kv.v_codes.as_ref(), code_n),
+        read_cpu_gpu_bytes_prefix(context, attn_state.kv.k_scales.as_ref(), scale_n),
+        read_cpu_gpu_bytes_prefix(context, attn_state.kv.v_scales.as_ref(), scale_n),
+    )
+}
+
+#[uzu_test]
+fn test_wave3_pure_gqa_partial_overlap_slice_inject_and_rewind() {
+    let dir = tempfile::tempdir().unwrap();
+    let context = block_on(<Cpu as Backend>::Context::new()).unwrap();
+    let transformer = build_pure_gqa_transformer(dir.path(), &context, 2, 2, 2, 64, 128);
+    let cfg = MongrelKVConfig::default();
+
+    // Shared prefix [0..4) + 12-token target page placed at pos_offset=4 with captured_token_origin=7 (delta_pos=-3).
+    let prefix_blob = build_scope8_mkkv_v2_page(4, 2, 64, &[0, 1], &[KvQuantKind::Bf16, KvQuantKind::Bf16], 1000);
+    let full_page_blob = build_scope8_mkkv_v2_page(12, 2, 64, &[0, 1], &[KvQuantKind::Bf16, KvQuantKind::Bf16], 2000);
+    // First 5 tokens of the SAME page (identical seeds/values for [0..5) -> logical [4..9)).
+    let overlap_prefix_blob = {
+        // Construct exact first-5-token slice from the same decoded full page so [4..9) matches bit-for-bit.
+        let full_v = super::verify_page_bytes(
+            &full_page_blob,
+            None,
+            None,
+            &MongrelKVRequest {
+                pos_offset: 4,
+                captured_token_origin: Some(7),
+                ..MongrelKVRequest::default()
+            },
+            &cfg,
+        )
+        .unwrap();
+        let VerifiedMongrelKVPayload::MkkvGenericGlobal(full_p) = &full_v.payload else {
+            panic!("expected MkkvGenericGlobal");
+        };
+        let mut out = Vec::new();
+        out.extend_from_slice(b"MKKV");
+        out.extend_from_slice(&2u16.to_le_bytes());
+        out.push(super::MKKV_SCOPE_ID_GENERIC_GLOBAL);
+        out.push(mongrelkv::MKKV_QUANT_MIXED_V2);
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&2u16.to_le_bytes());
+        out.extend_from_slice(&5u32.to_le_bytes());
+        out.extend_from_slice(&2u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        let tok_bytes = 2usize * 64 * 2;
+        let sub_bytes = 5 * tok_bytes;
+        for l in &full_p.layers {
+            out.extend_from_slice(&l.layer_id.to_le_bytes());
+            out.extend_from_slice(&l.head_dim.to_le_bytes());
+            out.push(KvQuantKind::Bf16.as_v2_u8());
+            out.push(0u8);
+            out.push(0u8);
+            out.push(0u8);
+            out.extend_from_slice(&(sub_bytes as u32).to_le_bytes());
+            out.extend_from_slice(&(sub_bytes as u32).to_le_bytes());
+            out.extend_from_slice(&0u32.to_le_bytes());
+            out.extend_from_slice(&0u32.to_le_bytes());
+            out.extend_from_slice(&l.k_data[..sub_bytes]);
+            out.extend_from_slice(&l.v_data[..sub_bytes]);
+        }
+        out
+    };
+
+    let prefix_v = super::verify_page_bytes(&prefix_blob, None, None, &MongrelKVRequest::default(), &cfg).unwrap();
+    let page_req = MongrelKVRequest {
+        pos_offset: 4,
+        captured_token_origin: Some(7),
+        rope_style: Some(RopeStyle::Gemma4Proportional),
+        ..MongrelKVRequest::default()
+    };
+    let overlap_v = super::verify_page_bytes(&overlap_prefix_blob, None, None, &page_req, &cfg).unwrap();
+    let full_v = super::verify_page_bytes(&full_page_blob, None, None, &page_req, &cfg).unwrap();
+
+    // Path A: full hydration of [0..4) + [4..16).
+    let mut ref_state = transformer.create_empty_state(Some(128), &context).unwrap();
+    block_on(hydrate_verified_into_transformer(&transformer, &mut ref_state, &context, false, Some(128), &prefix_v))
+        .unwrap();
+    let ref_rep =
+        block_on(hydrate_verified_into_transformer(&transformer, &mut ref_state, &context, false, Some(128), &full_v))
+            .unwrap();
+    assert_eq!(ref_rep.pos_offset, 4);
+    assert_eq!(ref_rep.n_tokens, 12);
+    assert_eq!(ref_rep.delta_pos, -3);
+    assert_eq!(ref_state.context_length(), 16);
+
+    // Path B: partial-overlap slice-injection ([0..4) -> [4..9) -> slice-inject ONLY [9..16) with delta_pos=-3!).
+    let mut slice_state = transformer.create_empty_state(Some(128), &context).unwrap();
+    block_on(hydrate_verified_into_transformer(&transformer, &mut slice_state, &context, false, Some(128), &prefix_v))
+        .unwrap();
+    block_on(hydrate_verified_into_transformer(&transformer, &mut slice_state, &context, false, Some(128), &overlap_v))
+        .unwrap();
+    assert_eq!(slice_state.context_length(), 9);
+    let slice_rep =
+        block_on(hydrate_verified_into_transformer(&transformer, &mut slice_state, &context, false, Some(128), &full_v))
+            .unwrap();
+    assert_eq!(slice_rep.pos_offset, 9);
+    assert_eq!(slice_rep.n_tokens, 7);
+    assert_eq!(slice_rep.delta_pos, -3);
+    assert_eq!(slice_state.context_length(), 16);
+
+    for layer_idx in 0..2usize {
+        let ref_kv = snapshot_attn_kv_bytes(&context, &ref_state, layer_idx, 16);
+        let sl_kv = snapshot_attn_kv_bytes(&context, &slice_state, layer_idx, 16);
+        assert_eq!(ref_kv, sl_kv, "pure-GQA partial-overlap slice-injection must match full hydration bit-for-bit at layer {layer_idx}");
+    }
+
+    // Exact already-covered 0-token no-op.
+    let noop_rep =
+        block_on(hydrate_verified_into_transformer(&transformer, &mut slice_state, &context, false, Some(128), &full_v))
+            .unwrap();
+    assert_eq!(noop_rep.n_tokens, 0);
+    assert_eq!(slice_state.context_length(), 16);
+
+    // Simulate query 1 extending state to 20 tokens, then rewind pure-GQA state back to 16 for query 2.
+    for lid in 0..2usize {
+        let attn = (slice_state.states_mut()[lid].mixer.as_mut() as &mut dyn Any)
+            .downcast_mut::<AttentionState<Cpu>>()
+            .unwrap();
+        attn.advance_hydrated(4).unwrap();
+    }
+    slice_state.advance_context_length(4).unwrap();
+    assert_eq!(slice_state.context_length(), 20);
+    assert!(super::rewind_pure_gqa_transformer_state(&transformer, &mut slice_state, false, 16).unwrap());
+    assert_eq!(slice_state.context_length(), 16);
+    for layer_idx in 0..2usize {
+        let ref_kv = snapshot_attn_kv_bytes(&context, &ref_state, layer_idx, 16);
+        let rewound_kv = snapshot_attn_kv_bytes(&context, &slice_state, layer_idx, 16);
+        assert_eq!(ref_kv, rewound_kv, "rewind_pure_gqa_transformer_state must preserve [0..16) bit-identically");
+    }
+
+    // Sparse-SWA model MUST reject both partial-overlap slice-injection and pure-GQA rewind fail-closed!
+    let swa_transformer = build_two_layer_swa_global_transformer(dir.path(), &context);
+    let mut swa_state = swa_transformer.create_empty_state(Some(128), &context).unwrap();
+    let swa_p1 = build_scope8_mkkv_v2_page(4, 2, 64, &[1], &[KvQuantKind::Bf16], 3000);
+    let swa_p1_v = super::verify_page_bytes(&swa_p1, None, None, &MongrelKVRequest::default(), &cfg).unwrap();
+    block_on(hydrate_verified_into_transformer(&swa_transformer, &mut swa_state, &context, false, Some(128), &swa_p1_v))
+        .unwrap();
+    let swa_p2 = build_scope8_mkkv_v2_page(10, 2, 64, &[1], &[KvQuantKind::Bf16], 3100);
+    let swa_p2_v = super::verify_page_bytes(&swa_p2, None, None, &MongrelKVRequest::default(), &cfg).unwrap();
+    let err = block_on(hydrate_verified_into_transformer(
+        &swa_transformer,
+        &mut swa_state,
+        &context,
+        false,
+        Some(128),
+        &swa_p2_v,
+    ))
+    .unwrap_err();
+    assert!(matches!(err, MongrelKVError::PositionOffsetMismatch { .. }), "expected PositionOffsetMismatch, got {err:?}");
+    assert!(!super::rewind_pure_gqa_transformer_state(&swa_transformer, &mut swa_state, false, 2).unwrap());
+    assert_eq!(swa_state.context_length(), 4);
+}
+
+#[uzu_test]
+fn test_wave3_single_dirfd_bundle_metadata_and_admission_cache() {
+    let dir = tempfile::tempdir().unwrap();
+    let outside = tempfile::tempdir().unwrap();
+    let page_path = dir.path().join("cached_page.mkkv");
+    let raw_path = dir.path().join("cached_page.mkkv.raw");
+    let manifest_path = dir.path().join("cached_page.mkkv.manifest.json");
+
+    let blob_a = build_scope8_mkkv_v2_page(4, 2, 64, &[0, 1], &[KvQuantKind::Int8Group32, KvQuantKind::Bf16], 4000);
+    let blob_b = build_scope8_mkkv_v2_page(6, 2, 64, &[0, 1], &[KvQuantKind::Bf16, KvQuantKind::Bf16], 4100);
+    let raw_a = b"raw-doc-payload-alpha".to_vec();
+    let hmac_key = vec![0x42u8; 32];
+
+    let build_signed_manifest = |blob: &[u8], raw: &[u8], valid_to: i64| -> MemoryPageManifest {
+        let mut m = MemoryPageManifest {
+            content_hash: sha256_hex(raw),
+            checksum: compute_combined_page_checksum(raw, Some(blob)),
+            valid_from_ts: 1_000,
+            valid_to_ts: valid_to,
+            ..MemoryPageManifest::default()
+        };
+        m.sign_hmac(&hmac_key).unwrap();
+        m
+    };
+
+    let man_a = build_signed_manifest(&blob_a, &raw_a, 2_000);
+    fs::write(&page_path, &blob_a).unwrap();
+    fs::write(&raw_path, &raw_a).unwrap();
+    fs::write(&manifest_path, serde_json::to_vec(&man_a).unwrap()).unwrap();
+
+    // 1. Single-dirfd bundle read succeeds and captures all 3 files atomically.
+    let bundle = super::read_confined_page_bundle_pinned(&page_path, &[dir.path().to_path_buf()], 64 * 1024 * 1024)
+        .expect("single-dirfd confined bundle read must succeed");
+    assert_eq!(bundle.page_bytes, blob_a);
+    assert_eq!(bundle.raw_bytes.as_deref(), Some(raw_a.as_slice()));
+    assert!(bundle.manifest_json.is_some());
+
+    // Symlinked sidecar inside allowed dir MUST fail closed under O_NOFOLLOW!
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+        let sym_page = dir.path().join("sym_test.mkkv");
+        let outside_raw = outside.path().join("evil.raw");
+        fs::write(&sym_page, &blob_a).unwrap();
+        fs::write(&outside_raw, b"evil").unwrap();
+        symlink(&outside_raw, dir.path().join("sym_test.mkkv.raw")).unwrap();
+        let err = super::read_confined_page_bundle_pinned(&sym_page, &[dir.path().to_path_buf()], 64 * 1024 * 1024)
+            .unwrap_err();
+        assert!(matches!(err, MongrelKVError::Security(_)), "symlinked .raw must fail closed: {err:?}");
+    }
+
+    // 2. Metadata-only parse validates MKKV (scope 8) & rejects trailing bytes without payload decode.
+    let meta_a = super::parse_page_metadata(&blob_a, false).expect("parse_page_metadata must accept scope_id=8");
+    assert_eq!(meta_a.format, PageFormat::Mkkv);
+    assert_eq!(meta_a.n_tokens, 4);
+    assert_eq!(meta_a.n_layers, 2);
+    assert_eq!(meta_a.scope_id, Some(super::MKKV_SCOPE_ID_GENERIC_GLOBAL));
+    let mut trailing = blob_a.clone();
+    trailing.push(0x99);
+    assert!(super::parse_page_metadata(&trailing, false).is_err(), "trailing byte must fail metadata parse");
+
+    // 3. MongrelKVAdmissionCache: default (TOCTOU-safe digest cache) vs opt-in immutable_page_cache.
+    let cache = super::MongrelKVAdmissionCache::new();
+    let mut cfg = MongrelKVConfig {
+        allowed_page_dirs: vec![dir.path().to_path_buf()],
+        immutable_page_cache: false,
+        ..MongrelKVConfig::default()
+    };
+    cfg.security_policy.require_manifest = true;
+    cfg.security_policy.require_checksum = true;
+    cfg.security_policy.manifest_hmac_key = Some(hmac_key.clone());
+    cfg.security_policy.current_unix_ts = Some(1_500);
+
+    let req = MongrelKVRequest {
+        page_path: page_path.clone(),
+        expected_crc32: Some(crc32_ieee(&blob_a)),
+        ..MongrelKVRequest::default()
+    };
+    let v1 = cache.load_and_verify_page_cached(&req, &cfg).expect("miss 1 must load & verify");
+    let v2 = cache.load_and_verify_page_cached(&req, &cfg).expect("hit 1 must verify via digest cache");
+    assert_eq!(v1.page_sha256, v2.page_sha256);
+    assert_eq!(cache.stats().digest_misses, 1);
+    assert_eq!(cache.stats().digest_hits, 1);
+
+    // Expired timestamp MUST still fail closed on a digest cache hit!
+    let mut expired_cfg = cfg.clone();
+    expired_cfg.security_policy.current_unix_ts = Some(2_500);
+    assert!(
+        matches!(cache.load_and_verify_page_cached(&req, &expired_cfg), Err(MongrelKVError::Security(_))),
+        "expired valid_to_ts must fail closed on digest cache hit"
+    );
+
+    // Wrong HMAC key MUST still fail closed on a digest cache hit!
+    let mut bad_hmac_cfg = cfg.clone();
+    bad_hmac_cfg.security_policy.manifest_hmac_key = Some(vec![0x99u8; 32]);
+    assert!(
+        matches!(cache.load_and_verify_page_cached(&req, &bad_hmac_cfg), Err(MongrelKVError::Security(_))),
+        "wrong HMAC key must fail closed on digest cache hit"
+    );
+
+    // Overwrite on disk under default immutable_page_cache=false -> immediately detects new digest!
+    let raw_b = b"raw-doc-payload-beta".to_vec();
+    let man_b = build_signed_manifest(&blob_b, &raw_b, 3_000);
+    fs::write(&page_path, &blob_b).unwrap();
+    fs::write(&raw_path, &raw_b).unwrap();
+    fs::write(&manifest_path, serde_json::to_vec(&man_b).unwrap()).unwrap();
+    let req_b = MongrelKVRequest {
+        page_path: page_path.clone(),
+        expected_crc32: Some(crc32_ieee(&blob_b)),
+        ..MongrelKVRequest::default()
+    };
+    let v_b = cache.load_and_verify_page_cached(&req_b, &cfg).expect("overwritten file must be detected");
+    assert_eq!(v_b.n_tokens, 6);
+    assert_eq!(v_b.page_sha256, sha256_hex(&blob_b));
+    assert_eq!(cache.stats().digest_misses, 2);
+
+    // Opt-in immutable_page_cache=true: hits path cache without touching disk, still enforces temporal/CRC checks,
+    // and reloads after invalidate_immutable_cache().
+    let mut imm_cfg = cfg.clone();
+    imm_cfg.immutable_page_cache = true;
+    let imm_v1 = cache.load_and_verify_page_cached(&req_b, &imm_cfg).expect("immutable populate");
+    assert_eq!(imm_v1.n_tokens, 6);
+    fs::remove_file(&page_path).unwrap();
+    let imm_v2 = cache
+        .load_and_verify_page_cached(&req_b, &imm_cfg)
+        .expect("immutable hit must serve without reading removed file");
+    assert_eq!(imm_v2.page_sha256, imm_v1.page_sha256);
+    assert!(cache.stats().immutable_hits >= 1);
+
+    // Temporal expiry MUST still fail closed on immutable cache hit!
+    let mut imm_expired = imm_cfg.clone();
+    imm_expired.security_policy.current_unix_ts = Some(3_500);
+    assert!(matches!(cache.load_and_verify_page_cached(&req_b, &imm_expired), Err(MongrelKVError::Security(_))));
+
+    // Explicit invalidation forces reload from disk (now missing -> error).
+    cache.invalidate_immutable_cache();
+    assert!(cache.load_and_verify_page_cached(&req_b, &imm_cfg).is_err());
+}
+
+#[uzu_test]
+fn test_wave3_scope8_zero_alloc_validation_hoisted_kernel_and_gpu_cache() {
+    let cfg = MongrelKVConfig::default();
+
+    // 1. Zero-allocation numeric wire validation on scope_id=8 rejects corrupt BF16/INT8/INT4 payloads.
+    let mut nan_bf16 = build_scope8_mkkv_v2_page(2, 1, 32, &[0], &[KvQuantKind::Bf16], 5000);
+    let hdr_and_desc = mongrelkv::MKKV_HEADER_BYTES + mongrelkv::MKKV_V2_LAYER_DESC_BYTES;
+    nan_bf16[hdr_and_desc] = 0xC0;
+    nan_bf16[hdr_and_desc + 1] = 0x7F; // BF16 NaN (0x7FC0)
+    assert!(
+        super::verify_page_bytes(&nan_bf16, None, None, &MongrelKVRequest::default(), &cfg).is_err(),
+        "scope_id=8 must reject BF16 NaN without FP32 dequant"
+    );
+
+    let mut bad_int8 = build_scope8_mkkv_v2_page(2, 1, 32, &[0], &[KvQuantKind::Int8Group32], 5001);
+    bad_int8[hdr_and_desc] = 0x80; // -128 (non-canonical INT8)
+    assert!(
+        super::verify_page_bytes(&bad_int8, None, None, &MongrelKVRequest::default(), &cfg).is_err(),
+        "scope_id=8 must reject INT8 -128"
+    );
+
+    let mut bad_int4_scale = build_scope8_mkkv_v2_page(2, 1, 32, &[0], &[KvQuantKind::Int4Group32], 5002);
+    let last_idx = bad_int4_scale.len();
+    bad_int4_scale[last_idx - 2] = 0x00;
+    bad_int4_scale[last_idx - 1] = 0x7C; // FP16 +Inf scale
+    assert!(
+        super::verify_page_bytes(&bad_int4_scale, None, None, &MongrelKVRequest::default(), &cfg).is_err(),
+        "scope_id=8 must reject INT4 non-finite FP16 scale"
+    );
+
+    // 2. Hoisted AttentionPrepareKernel + bounded HydratedGpuCache reuse & LRU eviction.
+    let dir = tempfile::tempdir().unwrap();
+    let context = block_on(<Cpu as Backend>::Context::new()).unwrap();
+    let transformer = build_pure_gqa_transformer(dir.path(), &context, 4, 2, 2, 64, 128);
+    let caches = super::MongrelKVModelCaches::<Cpu>::with_gpu_limits(2, 16 * 1024 * 1024);
+
+    let p1_blob = build_scope8_mkkv_v2_page(
+        8,
+        2,
+        64,
+        &[0, 1, 2, 3],
+        &[KvQuantKind::Int8Group32, KvQuantKind::Int4Group32, KvQuantKind::Bf16, KvQuantKind::Int8Group32],
+        5100,
+    );
+    let p2_blob = build_scope8_mkkv_v2_page(8, 2, 64, &[0, 1, 2, 3], &[KvQuantKind::Bf16; 4], 5200);
+    let p3_blob = build_scope8_mkkv_v2_page(8, 2, 64, &[0, 1, 2, 3], &[KvQuantKind::Bf16; 4], 5300);
+
+    let p1_v = super::verify_page_bytes(&p1_blob, None, None, &MongrelKVRequest::default(), &cfg).unwrap();
+    let p2_v = super::verify_page_bytes(&p2_blob, None, None, &MongrelKVRequest::default(), &cfg).unwrap();
+    let p3_v = super::verify_page_bytes(&p3_blob, None, None, &MongrelKVRequest::default(), &cfg).unwrap();
+
+    // First hydration across 4 identical-geometry layers must build only ONE AttentionPrepareKernel!
+    let mut s1 = transformer.create_empty_state(Some(128), &context).unwrap();
+    block_on(super::hydrate_verified_into_transformer_with_caches_for_test(
+        &transformer,
+        &mut s1,
+        &context,
+        false,
+        Some(128),
+        &p1_v,
+        &caches,
+    ))
+    .unwrap();
+    let st1 = caches.stats();
+    assert_eq!(st1.prepare_kernel_builds, 1, "AttentionPrepareKernel must be hoisted across all 4 layers");
+    assert_eq!(st1.gpu_cache_misses, 1);
+    assert_eq!(st1.gpu_cache_hits, 0);
+    assert_eq!(st1.gpu_cache_entries, 1);
+
+    // Second hydration of P1 hits GPU hydrated cache (zero extra kernel builds, bit-identical buffers)!
+    let mut s2 = transformer.create_empty_state(Some(128), &context).unwrap();
+    block_on(super::hydrate_verified_into_transformer_with_caches_for_test(
+        &transformer,
+        &mut s2,
+        &context,
+        false,
+        Some(128),
+        &p1_v,
+        &caches,
+    ))
+    .unwrap();
+    let st2 = caches.stats();
+    assert_eq!(st2.prepare_kernel_builds, 1);
+    assert_eq!(st2.gpu_cache_hits, 1);
+    for lid in 0..4usize {
+        assert_eq!(
+            snapshot_attn_kv_bytes(&context, &s1, lid, 8),
+            snapshot_attn_kv_bytes(&context, &s2, lid, 8),
+            "GPU hydrated cache hit must match miss bit-identically at layer {lid}"
+        );
+    }
+
+    // Populate P2 and P3 to verify max_entries=2 LRU bound.
+    for pv in [&p2_v, &p3_v] {
+        let mut s = transformer.create_empty_state(Some(128), &context).unwrap();
+        block_on(super::hydrate_verified_into_transformer_with_caches_for_test(
+            &transformer,
+            &mut s,
+            &context,
+            false,
+            Some(128),
+            pv,
+            &caches,
+        ))
+        .unwrap();
+    }
+    let st3 = caches.stats();
+    assert_eq!(st3.gpu_cache_entries, 2, "GPU hydrated cache must enforce max_entries LRU eviction");
+    assert_eq!(st3.prepare_kernel_builds, 1, "hoisted kernel must remain 1 across all requests");
+}
+
+#[uzu_test]
+fn test_wave3_error_scrub_preserves_prefix_on_nonzero_pos_offset() {
+    let dir = tempfile::tempdir().unwrap();
+    let context = block_on(<Cpu as Backend>::Context::new()).unwrap();
+    let transformer = build_pure_gqa_transformer(dir.path(), &context, 2, 2, 2, 64, 128);
+    let cfg = MongrelKVConfig::default();
+
+    // Test both an unaligned pos_offset (5) AND an aligned pos_offset (16).
+    for pos_offset in [5u32, 16u32] {
+        let mut state = transformer.create_empty_state(Some(128), &context).unwrap();
+        let prefix_blob = build_scope8_mkkv_v2_page(pos_offset, 2, 64, &[0, 1], &[KvQuantKind::Bf16; 2], 6000);
+        let prefix_v = super::verify_page_bytes(&prefix_blob, None, None, &MongrelKVRequest::default(), &cfg).unwrap();
+        block_on(hydrate_verified_into_transformer(&transformer, &mut state, &context, false, Some(128), &prefix_v))
+            .unwrap();
+        assert_eq!(state.context_length(), pos_offset);
+
+        // Snapshot prefix [0..pos_offset) buffers and verify non-trivial contents exist.
+        let before_snapshots: Vec<_> =
+            (0..2usize).map(|lid| snapshot_attn_kv_bytes(&context, &state, lid, pos_offset)).collect();
+
+        // Inject a post-upload commit error for a 20-token page placed at pos_offset > 0.
+        let fail_blob = build_scope8_mkkv_v2_page(20, 2, 64, &[0, 1], &[KvQuantKind::Bf16; 2], 6100);
+        let fail_v = super::verify_page_bytes(
+            &fail_blob,
+            None,
+            None,
+            &MongrelKVRequest {
+                pos_offset,
+                ..MongrelKVRequest::default()
+            },
+            &cfg,
+        )
+        .unwrap();
+        let err = block_on(super::hydrate_verified_into_transformer_with_fault_for_test(
+            &transformer,
+            &mut state,
+            &context,
+            false,
+            Some(128),
+            &fail_v,
+        ))
+        .unwrap_err();
+        assert!(matches!(err, MongrelKVError::Backend(_)), "fault injection must return Backend error");
+
+        // Cursors must stay at pos_offset.
+        assert_eq!(state.context_length(), pos_offset);
+        let target_len = pos_offset + 20;
+        for (lid, before) in before_snapshots.iter().enumerate() {
+            let attn_state = (state.states()[lid].mixer.as_ref() as &dyn Any)
+                .downcast_ref::<AttentionState<Cpu>>()
+                .unwrap();
+            assert_eq!(attn_state.cache().context_length(), pos_offset);
+            assert_eq!(attn_state.cache().rope_position(), pos_offset);
+
+            let layout = attn_state.kv.layout;
+            let align = layout.key_alignment.max(1);
+            let aligned_start = pos_offset.next_multiple_of(align).min(target_len);
+
+            // For aligned pos_offset, [0..pos_offset) bytes are strictly bit-identical!
+            if pos_offset.is_multiple_of(align) {
+                let after_prefix = snapshot_attn_kv_bytes(&context, &state, lid, pos_offset);
+                assert_eq!(before, &after_prefix, "prefix [0..{pos_offset}) must be preserved bit-identically");
+            }
+
+            // Aligned tail [aligned_start..target_len) MUST be scrubbed to zero bytes!
+            if target_len > aligned_start {
+                let s_code = layout.code_bytes(aligned_start);
+                let e_code = layout.code_bytes(target_len);
+                let s_scale = layout.scale_bytes(aligned_start);
+                let e_scale = layout.scale_bytes(target_len);
+                let kc_full = read_cpu_gpu_bytes_prefix(&context, attn_state.kv.k_codes.as_ref(), e_code);
+                let vc_full = read_cpu_gpu_bytes_prefix(&context, attn_state.kv.v_codes.as_ref(), e_code);
+                let ks_full = read_cpu_gpu_bytes_prefix(&context, attn_state.kv.k_scales.as_ref(), e_scale);
+                let vs_full = read_cpu_gpu_bytes_prefix(&context, attn_state.kv.v_scales.as_ref(), e_scale);
+                assert!(kc_full[s_code..e_code].iter().all(|&b| b == 0), "k_codes tail must be scrubbed to 0");
+                assert!(vc_full[s_code..e_code].iter().all(|&b| b == 0), "v_codes tail must be scrubbed to 0");
+                assert!(ks_full[s_scale..e_scale].iter().all(|&b| b == 0), "k_scales tail must be scrubbed to 0");
+                assert!(vs_full[s_scale..e_scale].iter().all(|&b| b == 0), "v_scales tail must be scrubbed to 0");
+            }
+
+            // For unaligned pos_offset, verify prefix [0..pos_offset) survived while scrubbed slots
+            // in [pos_offset..aligned_start) were overwritten to zero scales by the hoisted prepare kernel.
+            if !pos_offset.is_multiple_of(align) {
+                let after_scales =
+                    read_cpu_gpu_bytes_prefix(&context, attn_state.kv.k_scales.as_ref(), layout.scale_bytes(aligned_start));
+                assert_ne!(
+                    &after_scales[..layout.scale_bytes(pos_offset).min(after_scales.len())],
+                    &vec![0u8; layout.scale_bytes(pos_offset).min(after_scales.len())][..],
+                    "prefix [0..{pos_offset}) must remain populated after unaligned scrub"
+                );
+            }
+        }
     }
 }

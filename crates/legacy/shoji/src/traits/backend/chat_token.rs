@@ -100,4 +100,16 @@ pub trait Instance:
     ) -> Pin<Box<dyn Future<Output = Result<(), Error>> + Send + 'a>> {
         Box::pin(async { Err(Error::from("Backend does not support MongrelKV hydration")) })
     }
+
+    /// Rewind a pure-GQA (all owned layers global non-SWA attention) state back to
+    /// `target_len` tokens without touching `[0..target_len)` KV contents, so
+    /// independent queries sharing the same hydrated prefix reuse it without reset.
+    /// Returns `Ok(false)` when unsupported or the model is not pure-GQA.
+    fn rewind_pure_gqa(
+        &self,
+        _state: &mut dyn State,
+        _target_len: u32,
+    ) -> Result<bool, Error> {
+        Ok(false)
+    }
 }

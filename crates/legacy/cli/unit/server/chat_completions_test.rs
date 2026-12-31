@@ -1355,3 +1355,156 @@ fn mongrel_kv_non_bolt_page_store_props_and_thinking_rejection() {
 
     let _ = B64.encode(&blob);
 }
+
+#[test]
+fn mongrel_kv_page_store_charges_expanded_mhsp_fp32_memory_and_admission_cache() {
+    use mongrelkv::{
+        HybridEnvelope, HybridFamily, HybridRecurrentQuant, MHSP_LAYER_TYPE_GDN, MHSP_LAYER_TYPE_QSA,
+        MHSP_PRESENCE_CONV, MHSP_PRESENCE_GDN, MHSP_PRESENCE_KV, Qwen4GdnState, Qwen4Header, Qwen4KvType,
+        Qwen4LayerRow, Qwen4LayerState, Qwen4StatePage, quantize_f32_to_f16_bytes,
+    };
+    use uzu_engine::mongrelkv::{
+        MongrelKVAdmissionCache, estimate_verified_page_memory_bytes, verify_page_bytes_for_cache,
+    };
+
+    use crate::server::mongrelkv_pages::MongrelKVPageStore;
+
+    // Build a compact MHSP v2 (Int8Group32) page whose compressed wire size is ~3.2x smaller
+    // than its expanded in-memory FP32 recurrent arrays!
+    let n_pos = 2u32;
+    let nv = 4u32;
+    let nk = 1u32;
+    let dk = 64u32;
+    let dv = 64u32;
+    let dconv = 4u32;
+    let gdn_c = 2 * nk * dk + nv * dv; // 384
+    let conv_elems = ((dconv - 1) * gdn_c) as usize;
+    let state_elems = (nv * dv * dk) as usize; // 16,384 FP32 elems = 65,536 B expanded vs ~17,408 B Int8 wire!
+
+    let header = Qwen4Header {
+        hidden: 64,
+        n_layers: 2,
+        n_qsa: 1,
+        n_gdn: 1,
+        n_kv_heads: 2,
+        head_dim: 64,
+        idx_hd: 0,
+        idx_kpool: 0,
+        ple_index: 0,
+        hc: 0,
+        gdn_nk: nk,
+        gdn_nv: nv,
+        gdn_dk: dk,
+        gdn_dv: dv,
+        gdn_dconv: dconv,
+        ple_conv_k: 1,
+        ple_ngram: 0,
+        vocab: 1024,
+        kv_type: Qwen4KvType::F16,
+        has_mtp: 0,
+        enable_thinking: 0,
+        reserved: 0,
+    };
+    let kv_f32 = vec![0.25f32; (n_pos * header.n_kv_heads * header.head_dim) as usize];
+    let kv_f16 = quantize_f32_to_f16_bytes(&kv_f32, "qsa_kv").unwrap();
+    let tok_hist = [1i32, 2i32];
+    let tok_hist_le: Vec<u8> = tok_hist.iter().flat_map(|t| t.to_le_bytes()).collect();
+    let prefix_sha = mongrelkv::sha256_bytes(&tok_hist_le);
+    let page = Qwen4StatePage {
+        envelope: HybridEnvelope::new_with_quant(
+            HybridFamily::Qwen4,
+            n_pos,
+            64,
+            [1u8; 32],
+            [2u8; 32],
+            [3u8; 32],
+            prefix_sha,
+            HybridRecurrentQuant::Int8Group32,
+        ),
+        header,
+        layers: vec![
+            Qwen4LayerState {
+                row: Qwen4LayerRow {
+                    layer_id: 0,
+                    layer_type: MHSP_LAYER_TYPE_GDN,
+                    presence: MHSP_PRESENCE_CONV | MHSP_PRESENCE_GDN,
+                    pool_stride: 1,
+                    n_pool: n_pos,
+                    reserved: 0,
+                },
+                k_bytes: None,
+                v_bytes: None,
+                indexer: None,
+                gdn: Some(Qwen4GdnState {
+                    conv_state: Some(vec![0.1f32; conv_elems]),
+                    state: Some(vec![0.2f32; state_elems]),
+                }),
+            },
+            Qwen4LayerState {
+                row: Qwen4LayerRow {
+                    layer_id: 1,
+                    layer_type: MHSP_LAYER_TYPE_QSA,
+                    presence: MHSP_PRESENCE_KV,
+                    pool_stride: 1,
+                    n_pool: n_pos,
+                    reserved: 0,
+                },
+                k_bytes: Some(kv_f16.clone()),
+                v_bytes: Some(kv_f16),
+                indexer: None,
+                gdn: None,
+            },
+        ],
+        ple_conv: Vec::new(),
+        tok_hist: vec![1, 2],
+        last_h_nextn: Vec::new(),
+    };
+    let blob = page.encode_with_quant(HybridRecurrentQuant::Int8Group32).unwrap();
+
+    let (verified, _crc) =
+        verify_page_bytes_for_cache(&blob, &uzu_engine::mongrelkv::MongrelKVRequest::default(), &MongrelKVConfig::default())
+            .unwrap();
+    let expanded = estimate_verified_page_memory_bytes(&verified);
+    assert!(
+        expanded > blob.len() * 2,
+        "MHSP v2 expanded FP32 footprint ({expanded}) must significantly exceed compressed wire size ({})",
+        blob.len()
+    );
+
+    // Budget big enough for compressed wire bytes, but too small for expanded FP32 arrays -> MUST fail closed!
+    let tight_store = MongrelKVPageStore::with_limits(8, blob.len() + 2048);
+    let err = tight_store.put("tenant-a", Some("mhsp-big"), blob.clone(), false).unwrap_err();
+    assert_eq!(err.0, "invalid_mongrel_kv_request");
+    assert!(err.1.contains("exceeds cache budget"), "unexpected error: {}", err.1);
+    assert_eq!(tight_store.total_resident_bytes(), 0);
+
+    // Budget allowing only 1 expanded page -> inserting a 2nd handle evicts the 1st cleanly by expanded charge!
+    let one_slot_store = MongrelKVPageStore::with_limits(8, expanded + 4096);
+    one_slot_store.put("tenant-a", Some("h1"), blob.clone(), false).unwrap();
+    assert_eq!(one_slot_store.len(), 1);
+    assert_eq!(one_slot_store.total_resident_bytes(), expanded);
+    let entry = one_slot_store.get("tenant-a", "h1").unwrap();
+    assert_eq!(entry.resident_bytes, expanded);
+    assert_eq!(entry.bytes_len, blob.len());
+
+    one_slot_store.put("tenant-a", Some("h2"), blob.clone(), false).unwrap();
+    assert_eq!(one_slot_store.len(), 1, "h1 must be evicted when 2*expanded exceeds budget");
+    assert!(one_slot_store.get("tenant-a", "h1").is_err());
+    assert!(one_slot_store.get("tenant-a", "h2").is_ok());
+
+    // Verify parse_and_verify_mongrel_kv_with_caches routes disk pages through MongrelKVAdmissionCache.
+    let dir = tempfile::tempdir().unwrap();
+    let mhsp_path = dir.path().join("qwen4.mhsp");
+    std::fs::write(&mhsp_path, &blob).unwrap();
+    let cfg = MongrelKVConfig {
+        allowed_page_dirs: vec![dir.path().to_path_buf()],
+        ..MongrelKVConfig::default()
+    };
+    let admission_cache = MongrelKVAdmissionCache::new();
+    let raw_req = serde_json::json!({ "page_path": mhsp_path.to_str().unwrap() });
+    let r1 = parse_and_verify_mongrel_kv_with_caches(&raw_req, &[], &cfg, None, Some(&admission_cache)).unwrap();
+    let r2 = parse_and_verify_mongrel_kv_with_caches(&raw_req, &[], &cfg, None, Some(&admission_cache)).unwrap();
+    assert_eq!(r1.page_sha256, r2.page_sha256);
+    assert_eq!(admission_cache.stats().digest_misses, 1);
+    assert_eq!(admission_cache.stats().digest_hits, 1);
+}

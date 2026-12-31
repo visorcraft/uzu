@@ -241,6 +241,32 @@ impl ChatSession {
         }
     }
 
+    /// Rewind a pure-GQA hydrated session back to `prefix_len` tokens while
+    /// preserving the hydrated KV prefix and isolation salt, clearing only
+    /// post-prefix conversation history so an independent query reuses the
+    /// hydrated prefix without resetting or re-hydrating.
+    pub async fn rewind_to_mongrelkv_prefix(
+        &self,
+        prefix_len: u32,
+    ) -> Result<bool, ChatSessionError> {
+        {
+            let state = self.state.lock().await;
+            if *state != ChatSessionState::Idle {
+                return Err(ChatSessionError::UnableToPerformOperationInCurrentState {});
+            }
+        }
+        let mut guard = self.instance.lock().await;
+        let rewound = match &mut *guard {
+            Instance::Token(session) => session.rewind_to_mongrelkv_prefix(prefix_len)?,
+            Instance::Message(_) => false,
+        };
+        drop(guard);
+        if rewound {
+            self.messages.lock().await.clear();
+        }
+        Ok(rewound)
+    }
+
     pub async fn add_tool(
         &mut self,
         descriptor: impl Into<ToolDescriptor>,

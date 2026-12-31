@@ -14,6 +14,7 @@ use crate::{
         vision::model::{VisionLoadError, VisionModel},
     },
     engine::Engine,
+    mongrelkv::MongrelKVModelCaches,
     safetensors::{ParameterLoader, ParameterLoaderError},
     speculators::dflash_tfm::{DFlashSpeculatorLoadError, DFlashTfmSpeculator},
     utils::file,
@@ -34,6 +35,7 @@ pub struct LanguageModel<B: Backend> {
     tokenizer: Arc<Tokenizer>,
     vision_model: Option<VisionModel<B>>,
     vocab_size: usize,
+    pub(crate) mongrelkv_caches: MongrelKVModelCaches<B>,
 }
 
 #[derive(Debug, Error)]
@@ -149,6 +151,7 @@ impl<B: Backend> Engine<B> {
             tokenizer,
             vision_model,
             vocab_size,
+            mongrelkv_caches: MongrelKVModelCaches::new(),
         })
     }
 }

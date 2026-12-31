@@ -19,7 +19,7 @@ use rocket::{
 use serde::{Deserialize, Serialize};
 use uzu_engine::mongrelkv::{
     MongrelKVConfig, MongrelKVError, MongrelKVRequest, VerifiedMongrelKVPage, VerifiedMongrelKVPayload,
-    verify_page_bytes_for_cache,
+    estimate_verified_page_memory_bytes, verify_page_bytes_for_cache,
 };
 
 use crate::server::{
@@ -41,7 +41,11 @@ pub struct CachedPageEntry {
     pub verified: Arc<VerifiedMongrelKVPage>,
     pub crc32: u32,
     pub sha256: String,
+    #[allow(dead_code)]
     pub bytes_len: usize,
+    /// Accurate host-memory charge (max of wire length and expanded decoded
+    /// arrays, including MHSP FP32 recurrent `conv_state`/`state`/`indexer`).
+    pub resident_bytes: usize,
 }
 
 #[derive(Debug, Default)]
@@ -82,6 +86,11 @@ impl MongrelKVPageStore {
 
     pub fn len(&self) -> usize {
         self.inner.lock().unwrap_or_else(std::sync::PoisonError::into_inner).entries.len()
+    }
+
+    #[cfg(test)]
+    pub fn total_resident_bytes(&self) -> usize {
+        self.inner.lock().unwrap_or_else(std::sync::PoisonError::into_inner).total_bytes
     }
 
     #[cfg(test)]
@@ -141,10 +150,14 @@ impl MongrelKVPageStore {
                 format!("MongrelKV page byte length {bytes_len} outside [1, {max_blob}]"),
             ));
         }
-        if bytes_len > self.max_total_bytes {
+        let resident_bytes = bytes_len.max(estimate_verified_page_memory_bytes(&verified));
+        if resident_bytes > self.max_total_bytes {
             return Err((
                 "invalid_mongrel_kv_request",
-                format!("MongrelKV page size {bytes_len} exceeds cache budget {}", self.max_total_bytes),
+                format!(
+                    "MongrelKV decoded page resident memory ({resident_bytes} bytes; wire={bytes_len} bytes) exceeds cache budget {}",
+                    self.max_total_bytes
+                ),
             ));
         }
         let (fmt_label, n_tokens, n_layers) = match &verified.payload {
@@ -163,26 +176,27 @@ impl MongrelKVPageStore {
             crc32,
             sha256: sha.clone(),
             bytes_len,
+            resident_bytes,
         };
         let key = (tenant, handle.clone());
         let mut guard = self.inner.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         if let Some(prev) = guard.entries.remove(&key) {
-            guard.total_bytes = guard.total_bytes.saturating_sub(prev.bytes_len);
+            guard.total_bytes = guard.total_bytes.saturating_sub(prev.resident_bytes);
             guard.order.retain(|k| k != &key);
         }
         while guard.entries.len() >= self.max_entries
-            || guard.total_bytes.saturating_add(bytes_len) > self.max_total_bytes
+            || guard.total_bytes.saturating_add(resident_bytes) > self.max_total_bytes
         {
             let Some(oldest) = guard.order.pop_front() else {
                 break;
             };
             if let Some(removed) = guard.entries.remove(&oldest) {
-                guard.total_bytes = guard.total_bytes.saturating_sub(removed.bytes_len);
+                guard.total_bytes = guard.total_bytes.saturating_sub(removed.resident_bytes);
             }
         }
         guard.entries.insert(key.clone(), entry);
         guard.order.push_back(key);
-        guard.total_bytes = guard.total_bytes.saturating_add(bytes_len);
+        guard.total_bytes = guard.total_bytes.saturating_add(resident_bytes);
         drop(guard);
 
         Ok(PutPageResponse {
@@ -203,10 +217,16 @@ impl MongrelKVPageStore {
     ) -> Result<CachedPageEntry, (&'static str, String)> {
         let tenant = normalize_label(tenant_id, "tenant_id", true)?;
         let clean_handle = normalize_label(handle, "page_handle", false)?;
-        let guard = self.inner.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        guard.entries.get(&(tenant, clean_handle.clone())).cloned().ok_or_else(|| {
+        let key = (tenant, clean_handle.clone());
+        let mut guard = self.inner.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let entry = guard.entries.get(&key).cloned().ok_or_else(|| {
             ("invalid_mongrel_kv_request", format!("MongrelKV page_handle '{clean_handle}' not found in tenant scope"))
-        })
+        })?;
+        if guard.order.back() != Some(&key) {
+            guard.order.retain(|k| k != &key);
+            guard.order.push_back(key);
+        }
+        Ok(entry)
     }
 
     pub fn delete(
@@ -219,7 +239,7 @@ impl MongrelKVPageStore {
         let key = (tenant, clean_handle);
         let mut guard = self.inner.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         if let Some(removed) = guard.entries.remove(&key) {
-            guard.total_bytes = guard.total_bytes.saturating_sub(removed.bytes_len);
+            guard.total_bytes = guard.total_bytes.saturating_sub(removed.resident_bytes);
             guard.order.retain(|k| k != &key);
             Ok(true)
         } else {

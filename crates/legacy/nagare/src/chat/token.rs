@@ -177,6 +177,31 @@ impl Session {
         Ok(())
     }
 
+    /// Rewind a pure-GQA hydrated session back to `prefix_len` tokens while
+    /// preserving `active_isolation_salt` and `hydrated_mongrelkv`, so an
+    /// independent query sharing the same page prefix avoids reset and
+    /// re-hydration. Returns `Ok(false)` if not eligible (leaving state intact).
+    pub fn rewind_to_mongrelkv_prefix(
+        &mut self,
+        prefix_len: u32,
+    ) -> Result<bool, ChatSessionError> {
+        if !self.prefix_valid || self.hydrated_mongrelkv.is_none() {
+            return Ok(false);
+        }
+        let rewound = self
+            .instance
+            .rewind_pure_gqa(self.state.as_mut(), prefix_len)
+            .map_err(ChatSessionError::from)?;
+        if !rewound {
+            return Ok(false);
+        }
+        self.encoding.reset().map_err(ChatSessionError::backend)?;
+        self.cached_image_ids.clear();
+        self.image_extra_tokens = 0;
+        self.prefix_valid = true;
+        Ok(true)
+    }
+
     pub async fn stream<'a>(
         &'a mut self,
         input: &'a [ChatMessage],
@@ -945,5 +970,221 @@ mod tests {
         assert!(first.is_err(), "failed re-hydration must fail closed");
         drop(s5);
         assert_eq!(session.active_isolation_salt(), None);
+    }
+
+    #[tokio::test]
+    async fn rewind_to_mongrelkv_prefix_reuses_hydrated_prefix_across_independent_queries() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        use hanashi::chat::hanashi::config::HanashiConfig;
+        use shoji::traits::backend::{Instance as BaseInstance, InstanceStream, NoMetricsStream};
+        use tokenizers::{
+            AddedToken, Tokenizer,
+            models::bpe::{BPE, Vocab},
+            pre_tokenizers::byte_level::ByteLevel,
+        };
+
+        struct DummyState {
+            hydrated: bool,
+            rewound_to: Option<u32>,
+        }
+        impl State for DummyState {}
+
+        struct MockRewindInstance {
+            tokenizer: Arc<Tokenizer>,
+            reply_token: u64,
+            eos_token: u64,
+            hydrate_calls: Arc<AtomicUsize>,
+            rewind_calls: Arc<AtomicUsize>,
+            state_calls: Arc<AtomicUsize>,
+        }
+
+        impl BaseInstance for MockRewindInstance {
+            type StreamConfig = StreamConfig;
+            type StreamInput = StreamInput;
+            type StreamOutput = StreamOutput;
+            type StreamMetrics = Option<TokenStreamMetrics>;
+
+            fn state(&self) -> Pin<Box<dyn Future<Output = Result<Box<dyn State>, Error>> + Send + '_>> {
+                let calls = Arc::clone(&self.state_calls);
+                Box::pin(async move {
+                    calls.fetch_add(1, Ordering::SeqCst);
+                    Ok(Box::new(DummyState {
+                        hydrated: false,
+                        rewound_to: None,
+                    }) as Box<dyn State>)
+                })
+            }
+
+            fn stream<'a>(
+                &'a self,
+                _input: &'a Self::StreamInput,
+                state: &'a mut dyn State,
+                _config: Self::StreamConfig,
+                _cancel_token: CancellationToken,
+            ) -> Pin<
+                Box<
+                    dyn InstanceStream<Item = Result<Self::StreamOutput, Error>, Metrics = Self::StreamMetrics>
+                        + Send
+                        + 'a,
+                >,
+            > {
+                let ds = (state as &dyn Any).downcast_ref::<DummyState>().unwrap();
+                assert!(ds.hydrated, "state must remain hydrated across pure-GQA rewind");
+                Box::pin(NoMetricsStream::new(stream::iter(vec![
+                    Ok(StreamOutput::Token(self.reply_token)),
+                    Ok(StreamOutput::Token(self.eos_token)),
+                ])))
+            }
+
+            fn peak_memory_usage(&self) -> Option<usize> {
+                None
+            }
+        }
+
+        impl ChatTokenBackendInstance for MockRewindInstance {
+            fn with_config(
+                &self,
+                _config: ChatConfig,
+            ) -> Box<dyn ChatTokenBackendInstance> {
+                unreachable!()
+            }
+
+            fn tokenizer(&self) -> Arc<Tokenizer> {
+                Arc::clone(&self.tokenizer)
+            }
+
+            fn max_context_length(&self) -> Option<usize> {
+                Some(2048)
+            }
+
+            fn stop_token_ids(&self) -> Option<Box<[u64]>> {
+                Some(vec![self.eos_token].into_boxed_slice())
+            }
+
+            fn sampling_defaults(&self) -> SamplingParameters {
+                SamplingParameters::default()
+            }
+
+            fn hydrate_mongrelkv<'a>(
+                &'a self,
+                state: &'a mut dyn State,
+                _payload: Arc<dyn Any + Send + Sync>,
+            ) -> Pin<Box<dyn Future<Output = Result<(), Error>> + Send + 'a>> {
+                let calls = Arc::clone(&self.hydrate_calls);
+                let ds = (state as &mut dyn Any).downcast_mut::<DummyState>().unwrap();
+                Box::pin(async move {
+                    calls.fetch_add(1, Ordering::SeqCst);
+                    ds.hydrated = true;
+                    Ok(())
+                })
+            }
+
+            fn rewind_pure_gqa(
+                &self,
+                state: &mut dyn State,
+                target_len: u32,
+            ) -> Result<bool, Error> {
+                self.rewind_calls.fetch_add(1, Ordering::SeqCst);
+                let ds = (state as &mut dyn Any).downcast_mut::<DummyState>().unwrap();
+                ds.rewound_to = Some(target_len);
+                Ok(true)
+            }
+        }
+
+        let mut cfg = HanashiConfig::Qwen36.resolve().unwrap();
+        let vocab: Vocab =
+            ByteLevel::alphabet().into_iter().enumerate().map(|(id, c)| (c.to_string(), id as u32)).collect();
+        let mut tokenizer = Tokenizer::new(BPE::builder().vocab_and_merges(vocab, vec![]).build().unwrap());
+        tokenizer.with_pre_tokenizer(Some(ByteLevel::default().add_prefix_space(false)));
+        tokenizer.with_decoder(Some(ByteLevel::default()));
+        let mut special_tokens = cfg.parsing.framing_config().tokens;
+        special_tokens.push("<bos>".into());
+        tokenizer.add_special_tokens(
+            &special_tokens.into_iter().map(|token| AddedToken::from(token, true)).collect::<Vec<_>>(),
+        );
+        tokenizer.add_tokens(
+            &["system", "developer", "user", "assistant", "model", "tool"]
+                .map(|role| AddedToken::from(role, false).single_word(true)),
+        );
+        cfg.tokens.bos_token_id = cfg.tokens.bos_token_id.map(|_| tokenizer.token_to_id("<bos>").unwrap());
+        let reply_token = u64::from(tokenizer.token_to_id("A").unwrap());
+        let eos_token = u64::from(tokenizer.token_to_id("<|im_end|>").unwrap());
+        let tokenizer = Arc::new(tokenizer);
+        let encoding = Encoding::Hanashi(
+            HanashiEncodingImpl::new(
+                HanashiConfig::Custom {
+                    config: cfg,
+                },
+                Arc::clone(&tokenizer),
+            )
+            .unwrap(),
+        );
+
+        let hydrate_calls = Arc::new(AtomicUsize::new(0));
+        let rewind_calls = Arc::new(AtomicUsize::new(0));
+        let state_calls = Arc::new(AtomicUsize::new(0));
+        let instance: Arc<dyn ChatTokenBackendInstance> = Arc::new(MockRewindInstance {
+            tokenizer,
+            reply_token,
+            eos_token,
+            hydrate_calls: Arc::clone(&hydrate_calls),
+            rewind_calls: Arc::clone(&rewind_calls),
+            state_calls: Arc::clone(&state_calls),
+        });
+        let state = instance.state().await.unwrap();
+        let mut session = Session {
+            instance,
+            state,
+            encoding,
+            input: StreamInput::default(),
+            stop_token_ids: vec![eos_token].into_boxed_slice(),
+            #[cfg(any(target_os = "macos", target_os = "ios"))]
+            energy_recorder: EnergyRecorder::new(false),
+            prefix_valid: true,
+            active_isolation_salt: None,
+            hydrated_mongrelkv: None,
+            cached_image_ids: Vec::new(),
+            image_extra_tokens: 0,
+            _checkpoint: None,
+        };
+
+        let page: Arc<dyn Any + Send + Sync> = Arc::new(7u32);
+        let salt = "mongrelkv:cafebabe".to_string();
+        session.hydrate_mongrelkv(Arc::clone(&page), salt.clone()).await.unwrap();
+        assert_eq!(hydrate_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(state_calls.load(Ordering::SeqCst), 1);
+
+        // Query 1 on hydrated pure-GQA prefix.
+        let q1 = vec![ChatMessage::user().with_text("question one".into())];
+        let mut s1 = session.stream(&q1, ChatReplyConfig::default(), CancellationToken::new()).await;
+        while let Some(item) = s1.next().await {
+            item.unwrap();
+        }
+        drop(s1);
+        assert_eq!(session.active_isolation_salt(), Some(salt.as_str()));
+
+        // Independent Query 2 sharing the SAME page -> rewind to hydrated prefix_len=64 with ZERO reset/rehydrate!
+        assert!(session.rewind_to_mongrelkv_prefix(64).unwrap());
+        assert_eq!(rewind_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(session.active_isolation_salt(), Some(salt.as_str()));
+
+        let q2 = vec![ChatMessage::user().with_text("independent question two".into())];
+        let mut s2 = session.stream(&q2, ChatReplyConfig::default(), CancellationToken::new()).await;
+        while let Some(item) = s2.next().await {
+            item.unwrap();
+        }
+        drop(s2);
+        assert_eq!(
+            hydrate_calls.load(Ordering::SeqCst),
+            1,
+            "independent query after pure-GQA rewind must NOT re-hydrate page"
+        );
+        assert_eq!(
+            state_calls.load(Ordering::SeqCst),
+            1,
+            "independent query after pure-GQA rewind must NOT reset backend state"
+        );
+        assert_eq!(session.active_isolation_salt(), Some(salt.as_str()));
     }
 }
