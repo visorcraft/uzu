@@ -1860,7 +1860,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d045de693cb712d0b22c6a64be5b953f67b3ce00ab5ad3dd5d8b441886ab8e1a"
 dependencies = [
  "quote",
- "syn 3.0.10",
+ "syn 2.0.119",
 ]
 
 [[package]]
@@ -4936,8 +4936,8 @@ dependencies = [
 
 [[package]]
 name = "mongrelkv"
-version = "1.0.0"
-source = "git+https://github.com/visorcraft/MongrelKV?tag=v1.0.0#32055651dee1cbd1549d876656e5ef5a449c1d42"
+version = "1.2.0"
+source = "git+https://github.com/visorcraft/MongrelKV?tag=v1.2.0#7b406847234f93104e4c84b1ce19ec826cf6276f"
 dependencies = [
  "crc32fast",
  "libc",

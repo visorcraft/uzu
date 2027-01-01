@@ -34,404 +34,21 @@ use std::{
 
 use half::{bf16, f16};
 use mongrelkv::{
-    BOLT_GLOBAL_HEAD_DIM, BOLT_KV_HEADS, BOLT_LOCAL_HEAD_DIM, CHSP_FIXED_HEADER_BYTES, CascadeKvType,
-    CascadeStatePage, ConfinedPageBundle, HYBRID_ENVELOPE_BYTES, HybridEnvelope, KvQuantKind, MAX_HYBRID_PAGE_BYTES,
-    MAX_MANIFEST_BYTES, MAX_MKKV_BLOB_BYTES, MHSP_FIXED_HEADER_BYTES, MHSP_LAYER_ROW_BYTES, MHSP_LAYER_TYPE_GDN,
-    MHSP_LAYER_TYPE_QSA, MemoryPageManifest, MkkvLayer, MkkvPage, MongrelKvScope, PageFormat, PageSecurityPolicy,
-    PartialRopeDeltaTable, Qwen4KvType, Qwen4StatePage, RopeStyle, crc32_ieee, decode_mkkv_with_options,
-    dequantize_hybrid_kv_to_f32, escape_standard_cache_salt, parse_manifest_json, sha256_hex,
-    try_compute_prefix_cache_isolation_salt, verify_page_security,
+    BOLT_GLOBAL_HEAD_DIM, BOLT_KV_HEADS, BOLT_LOCAL_HEAD_DIM, CHSP_FIXED_HEADER_BYTES, CascadeKvType, CascadeStatePage,
+    ConfinedPageBundle, HYBRID_ENVELOPE_BYTES, HybridEnvelope, KvQuantKind, MAX_HYBRID_PAGE_BYTES, MAX_MANIFEST_BYTES,
+    MHSP_FIXED_HEADER_BYTES, MHSP_LAYER_ROW_BYTES, MHSP_LAYER_TYPE_GDN, MHSP_LAYER_TYPE_QSA, MKKV_MAX_GENERIC_LAYERS,
+    MemoryPageManifest, MkkvLayer, MkkvPage, MongrelKvScope, PageFormat, PageSecurityPolicy, PartialRopeDeltaTable,
+    Qwen4KvType, Qwen4StatePage, RopeStyle, crc32_ieee, decode_mkkv_with_options, dequantize_hybrid_kv_to_f32,
+    escape_standard_cache_salt, expected_layer_kv_lengths, fwht_f32_rows_in_place, parse_manifest_json,
+    resolve_max_mkkv_blob_bytes, resolve_max_mkkv_decoded_bytes, sha256_hex, try_compute_prefix_cache_isolation_salt,
+    verify_page_security,
 };
 use parking_lot::Mutex;
 
 /// Canonical wire scope ID for architecture-agnostic global-only MKKV pages (`"generic_global"`).
 pub const MKKV_SCOPE_ID_GENERIC_GLOBAL: u8 = 8;
-const MKKV_GENERIC_GLOBAL_MAX_LAYERS: usize = 64;
-
-fn validate_mkkv_tensor_wire_numeric(
-    data: &[u8],
-    scales_f16: &[u8],
-    quant: KvQuantKind,
-    n_elements: usize,
-) -> Result<(), MongrelKVError> {
-    match quant {
-        KvQuantKind::Bf16 => {
-            let exp_bytes = n_elements
-                .checked_mul(2)
-                .ok_or_else(|| MongrelKVError::Validation("MKKV bf16 size overflow".to_string()))?;
-            if data.len() != exp_bytes || !scales_f16.is_empty() {
-                return Err(MongrelKVError::Validation("MKKV bf16 buffer length mismatch".to_string()));
-            }
-            for &chunk in data.as_chunks::<2>().0 {
-                let bits = u16::from_le_bytes(chunk);
-                if (bits & 0x7F80) == 0x7F80 {
-                    return Err(MongrelKVError::Validation(format!(
-                        "MKKV bf16 payload contains non-finite value (0x{bits:04x})"
-                    )));
-                }
-            }
-            Ok(())
-        },
-        KvQuantKind::Int8Group32 => {
-            if !n_elements.is_multiple_of(32) {
-                return Err(MongrelKVError::Validation(
-                    "MKKV int8_g32 n_elements must be divisible by 32".to_string(),
-                ));
-            }
-            let exp_scales = (n_elements / 32)
-                .checked_mul(2)
-                .ok_or_else(|| MongrelKVError::Validation("MKKV int8_g32 scales overflow".to_string()))?;
-            if data.len() != n_elements || scales_f16.len() != exp_scales {
-                return Err(MongrelKVError::Validation("MKKV int8_g32 buffer length mismatch".to_string()));
-            }
-            for (grp, &sb) in data.as_chunks::<32>().0.iter().zip(scales_f16.as_chunks::<2>().0) {
-                let s_bits = u16::from_le_bytes(sb);
-                if (s_bits & 0x8000) != 0 {
-                    return Err(MongrelKVError::Validation(format!(
-                        "MKKV int8_g32 scale contains negative FP16 value (0x{s_bits:04x})"
-                    )));
-                }
-                let scale = f16_bits_to_f32_finite(s_bits)?;
-                for &b in grp {
-                    let q = b as i8;
-                    if q == i8::MIN {
-                        return Err(MongrelKVError::Validation(
-                            "MKKV int8_g32 contains non-canonical quantized value -128".to_string(),
-                        ));
-                    }
-                    if s_bits == 0 && q != 0 {
-                        return Err(MongrelKVError::Validation(format!(
-                            "MKKV int8_g32 has zero scale with non-zero quantized element {q}"
-                        )));
-                    }
-                    if !(f32::from(q) * scale).is_finite() {
-                        return Err(MongrelKVError::Validation(
-                            "MKKV int8_g32 dequantized non-finite value".to_string(),
-                        ));
-                    }
-                }
-            }
-            Ok(())
-        },
-        KvQuantKind::Int4Group32 => {
-            if !n_elements.is_multiple_of(32) {
-                return Err(MongrelKVError::Validation(
-                    "MKKV int4_g32 n_elements must be divisible by 32".to_string(),
-                ));
-            }
-            let exp_scales = (n_elements / 32)
-                .checked_mul(2)
-                .ok_or_else(|| MongrelKVError::Validation("MKKV int4_g32 scales overflow".to_string()))?;
-            if data.len() != n_elements / 2 || scales_f16.len() != exp_scales {
-                return Err(MongrelKVError::Validation("MKKV int4_g32 buffer length mismatch".to_string()));
-            }
-            for &sb in scales_f16.as_chunks::<2>().0 {
-                let s_bits = u16::from_le_bytes(sb);
-                let scale = f16_bits_to_f32_finite(s_bits)?;
-                if !(8.0f32 * scale).is_finite() {
-                    return Err(MongrelKVError::Validation(
-                        "MKKV int4_g32 dequantized non-finite value".to_string(),
-                    ));
-                }
-            }
-            Ok(())
-        },
-    }
-}
-
-fn validate_mkkv_layer_wire_numeric(
-    layer: &MkkvLayer,
-    page_quant: KvQuantKind,
-    n_tokens: u32,
-    n_kv_heads: u16,
-) -> Result<(), MongrelKVError> {
-    let eff_quant = layer.effective_quant(page_quant);
-    let n_el = (n_tokens as usize)
-        .checked_mul(usize::from(n_kv_heads))
-        .and_then(|v| v.checked_mul(usize::from(layer.head_dim)))
-        .ok_or_else(|| MongrelKVError::Validation("MKKV layer element count overflow".to_string()))?;
-    validate_mkkv_tensor_wire_numeric(&layer.k_data, &layer.k_scales_f16, eff_quant, n_el)?;
-    validate_mkkv_tensor_wire_numeric(&layer.v_data, &layer.v_scales_f16, eff_quant, n_el)?;
-    Ok(())
-}
-
-fn decode_mkkv_with_scope8(
-    blob: &[u8],
-    strict_bolt_geometry: bool,
-) -> Result<(MkkvPage, u8), MongrelKVError> {
-    if blob.len() < 20 || &blob[0..4] != b"MKKV" || blob[6] != MKKV_SCOPE_ID_GENERIC_GLOBAL {
-        let page = decode_mkkv_with_options(blob, strict_bolt_geometry)?;
-        let sid = page.scope.to_wire_id();
-        return Ok((page, sid));
-    }
-    if strict_bolt_geometry {
-        return Err(MongrelKVError::Validation(
-            "MKKV scope_id 8 ('generic_global') is incompatible with strict Bolt geometry".to_string(),
-        ));
-    }
-    let resolve_limit = |var_name: &str, default_bytes: usize, hard_max: usize| -> Result<usize, MongrelKVError> {
-        match std::env::var(var_name) {
-            Ok(raw) => {
-                if raw.is_empty() || !raw.bytes().all(|b| b.is_ascii_digit()) {
-                    return Err(MongrelKVError::Validation(format!(
-                        "{var_name} must be a positive base-10 integer byte count"
-                    )));
-                }
-                let parsed = raw.parse::<usize>().map_err(|_| {
-                    MongrelKVError::Validation(format!(
-                        "{var_name} value '{raw}' exceeds supported integer range"
-                    ))
-                })?;
-                if parsed == 0 || parsed > hard_max {
-                    return Err(MongrelKVError::Validation(format!(
-                        "{var_name} ({parsed}) must be in 1..={hard_max}"
-                    )));
-                }
-                Ok(parsed)
-            }
-            Err(std::env::VarError::NotPresent) => Ok(default_bytes),
-            Err(std::env::VarError::NotUnicode(_)) => Err(MongrelKVError::Validation(format!(
-                "{var_name} must be valid UTF-8 ASCII digits"
-            ))),
-        }
-    };
-    let default_blob = (1024usize * 1024 * 1024).max(MAX_MKKV_BLOB_BYTES);
-    #[cfg(target_pointer_width = "64")]
-    let (default_decoded, hard_blob, hard_decoded) = (
-        4usize * 1024 * 1024 * 1024,
-        4usize * 1024 * 1024 * 1024,
-        16usize * 1024 * 1024 * 1024,
-    );
-    #[cfg(not(target_pointer_width = "64"))]
-    let (default_decoded, hard_blob, hard_decoded) = (usize::MAX, usize::MAX, usize::MAX);
-    let format_cap_hint = |var_name: &str, required: usize, hard_max: usize| -> String {
-        if required > hard_max {
-            format!("exceeds hard maximum {hard_max} bytes")
-        } else {
-            format!("set {var_name} to at least {required} to override")
-        }
-    };
-    let max_blob_bytes = resolve_limit("MONGRELKV_MAX_BLOB_BYTES", default_blob, hard_blob)?;
-    let max_decoded_bytes = resolve_limit("MONGRELKV_MAX_DECODED_BYTES", default_decoded, hard_decoded)?;
-    if blob.len() > max_blob_bytes {
-        let hint = format_cap_hint("MONGRELKV_MAX_BLOB_BYTES", blob.len(), hard_blob);
-        return Err(MongrelKVError::Validation(format!(
-            "MKKV blob length {} exceeds limit {max_blob_bytes} ({hint})",
-            blob.len()
-        )));
-    }
-    let version = u16::from_le_bytes([blob[4], blob[5]]);
-    let quant_byte = blob[7];
-    let group_size = u16::from_le_bytes([blob[8], blob[9]]);
-    let n_kv_heads = u16::from_le_bytes([blob[10], blob[11]]);
-    let n_tokens = u32::from_le_bytes([blob[12], blob[13], blob[14], blob[15]]);
-    let n_layers = usize::from(u16::from_le_bytes([blob[16], blob[17]]));
-    let flags = u16::from_le_bytes([blob[18], blob[19]]);
-    if flags != 0 {
-        return Err(MongrelKVError::Validation(format!("unsupported non-zero MKKV flags 0x{flags:04x}")));
-    }
-    if n_tokens == 0 || n_kv_heads == 0 {
-        return Err(MongrelKVError::Validation("MKKV n_tokens and n_kv_heads must be >= 1".to_string()));
-    }
-    if n_layers == 0 || n_layers > MKKV_GENERIC_GLOBAL_MAX_LAYERS {
-        return Err(MongrelKVError::Validation(format!(
-            "MKKV generic_global n_layers ({n_layers}) must be in 1..={MKKV_GENERIC_GLOBAL_MAX_LAYERS}"
-        )));
-    }
-    let is_mixed_v2 = match version {
-        1 => false,
-        2 => {
-            if quant_byte != mongrelkv::MKKV_QUANT_MIXED_V2 || group_size != 0 {
-                return Err(MongrelKVError::Validation("MKKV v2 header quant_id/group_size invalid".to_string()));
-            }
-            true
-        },
-        other => {
-            return Err(MongrelKVError::Validation(format!("unsupported MKKV version {other}")));
-        },
-    };
-    let page_quant = if is_mixed_v2 {
-        KvQuantKind::Bf16
-    } else {
-        let q = KvQuantKind::from_v1_u8(quant_byte)
-            .ok_or_else(|| MongrelKVError::Validation(format!("unknown MKKV v1 quant_id {quant_byte}")))?;
-        if group_size != q.group_size() {
-            return Err(MongrelKVError::Validation("MKKV v1 group_size mismatch".to_string()));
-        }
-        q
-    };
-
-    let mut pos = mongrelkv::MKKV_HEADER_BYTES;
-    let mut prev_lid: Option<u16> = None;
-    let mut expanded_fp32_bytes = 0usize;
-    let mut layer_specs = Vec::with_capacity(n_layers);
-    for idx in 0..n_layers {
-        let (layer_id, head_dim, lq, k_len, v_len, ks_len, vs_len) = if !is_mixed_v2 {
-            let end = pos
-                .checked_add(mongrelkv::MKKV_V1_LAYER_DESC_BYTES)
-                .ok_or_else(|| MongrelKVError::Validation("MKKV offset overflow".to_string()))?;
-            let d = blob
-                .get(pos..end)
-                .ok_or_else(|| MongrelKVError::Validation("MKKV truncated v1 descriptor".to_string()))?;
-            pos = end;
-            let lid = u16::from_le_bytes([d[0], d[1]]);
-            let hd = u16::from_le_bytes([d[2], d[3]]);
-            if d[4] != 1 || d[5] != 0 {
-                return Err(MongrelKVError::Validation(format!(
-                    "MKKV v1 generic_global layer {lid} requires is_global=1 and reserved=0"
-                )));
-            }
-            (
-                lid,
-                hd,
-                page_quant,
-                u32::from_le_bytes([d[6], d[7], d[8], d[9]]) as usize,
-                u32::from_le_bytes([d[10], d[11], d[12], d[13]]) as usize,
-                u32::from_le_bytes([d[14], d[15], d[16], d[17]]) as usize,
-                u32::from_le_bytes([d[18], d[19], d[20], d[21]]) as usize,
-            )
-        } else {
-            let end = pos
-                .checked_add(mongrelkv::MKKV_V2_LAYER_DESC_BYTES)
-                .ok_or_else(|| MongrelKVError::Validation("MKKV offset overflow".to_string()))?;
-            let d = blob
-                .get(pos..end)
-                .ok_or_else(|| MongrelKVError::Validation("MKKV truncated v2 descriptor".to_string()))?;
-            pos = end;
-            let lid = u16::from_le_bytes([d[0], d[1]]);
-            let hd = u16::from_le_bytes([d[2], d[3]]);
-            let lq = KvQuantKind::from_v2_u8(d[4])
-                .ok_or_else(|| MongrelKVError::Validation(format!("MKKV v2 invalid layer_quant_id {}", d[4])))?;
-            if usize::from(d[5]) != usize::from(lq.group_size()) || d[6] != 0 || d[7] != 0 {
-                return Err(MongrelKVError::Validation(format!(
-                    "MKKV v2 layer {lid} invalid group_size or reserved bytes"
-                )));
-            }
-            (
-                lid,
-                hd,
-                lq,
-                u32::from_le_bytes([d[8], d[9], d[10], d[11]]) as usize,
-                u32::from_le_bytes([d[12], d[13], d[14], d[15]]) as usize,
-                u32::from_le_bytes([d[16], d[17], d[18], d[19]]) as usize,
-                u32::from_le_bytes([d[20], d[21], d[22], d[23]]) as usize,
-            )
-        };
-        if head_dim == 0 {
-            return Err(MongrelKVError::Validation(format!("MKKV layer {layer_id} head_dim must be >= 1")));
-        }
-        if let Some(prev) = prev_lid
-            && layer_id <= prev
-        {
-            return Err(MongrelKVError::Validation(format!(
-                "MKKV generic_global layer[{idx}] id ({layer_id}) must be strictly ascending after {prev}"
-            )));
-        }
-        prev_lid = Some(layer_id);
-        let (exp_dlen, exp_slen) = mongrelkv::mkkv::expected_layer_lengths(lq, n_tokens, n_kv_heads, head_dim)?;
-        if k_len != exp_dlen || v_len != exp_dlen || ks_len != exp_slen || vs_len != exp_slen {
-            return Err(MongrelKVError::Validation(format!(
-                "MKKV layer {layer_id} payload/scale byte length mismatch"
-            )));
-        }
-        let n_el = (n_tokens as usize)
-            .checked_mul(usize::from(n_kv_heads))
-            .and_then(|v| v.checked_mul(usize::from(head_dim)))
-            .ok_or_else(|| MongrelKVError::Validation("MKKV element count overflow".to_string()))?;
-        let layer_fp32 = n_el
-            .checked_mul(8)
-            .ok_or_else(|| MongrelKVError::Validation("MKKV FP32 size overflow".to_string()))?;
-        expanded_fp32_bytes = expanded_fp32_bytes
-            .checked_add(layer_fp32)
-            .ok_or_else(|| MongrelKVError::Validation("MKKV expanded FP32 overflow".to_string()))?;
-        let take_slice = |cursor: &mut usize, len: usize| -> Result<&[u8], MongrelKVError> {
-            let end = cursor
-                .checked_add(len)
-                .ok_or_else(|| MongrelKVError::Validation("MKKV slice overflow".to_string()))?;
-            let sl = blob
-                .get(*cursor..end)
-                .ok_or_else(|| MongrelKVError::Validation("MKKV truncated payload".to_string()))?;
-            *cursor = end;
-            Ok(sl)
-        };
-        let k_data = take_slice(&mut pos, k_len)?;
-        let v_data = take_slice(&mut pos, v_len)?;
-        let k_scales_f16 = take_slice(&mut pos, ks_len)?;
-        let v_scales_f16 = take_slice(&mut pos, vs_len)?;
-        layer_specs.push((layer_id, head_dim, lq, k_data, v_data, k_scales_f16, v_scales_f16));
-    }
-    if pos != blob.len() {
-        return Err(MongrelKVError::Validation(format!(
-            "MKKV trailing bytes after payload: {}",
-            blob.len() - pos
-        )));
-    }
-    if expanded_fp32_bytes > max_decoded_bytes {
-        let hint = format_cap_hint("MONGRELKV_MAX_DECODED_BYTES", expanded_fp32_bytes, hard_decoded);
-        return Err(MongrelKVError::Validation(format!(
-            "MKKV expanded FP32 size {expanded_fp32_bytes} exceeds limit {max_decoded_bytes} ({hint})"
-        )));
-    }
-    let mut layers = Vec::with_capacity(n_layers);
-    for (layer_id, head_dim, lq, k_data, v_data, k_scales_f16, v_scales_f16) in layer_specs {
-        let layer = MkkvLayer {
-            layer_id,
-            head_dim,
-            is_global: true,
-            quant: is_mixed_v2.then_some(lq),
-            k_data: k_data.to_vec(),
-            v_data: v_data.to_vec(),
-            k_scales_f16: k_scales_f16.to_vec(),
-            v_scales_f16: v_scales_f16.to_vec(),
-        };
-        validate_mkkv_layer_wire_numeric(&layer, page_quant, n_tokens, n_kv_heads)?;
-        layers.push(layer);
-    }
-    Ok((
-        MkkvPage {
-            scope: MongrelKvScope::Fa5To23GlobalOnly,
-            quant: page_quant,
-            group_size: if is_mixed_v2 { 0 } else { group_size },
-            n_tokens,
-            n_kv_heads,
-            is_mixed_v2,
-            layers,
-        },
-        MKKV_SCOPE_ID_GENERIC_GLOBAL,
-    ))
-}
-
-fn verify_generic_global_manifest(
-    page: &MkkvPage,
-    manifest: Option<&MemoryPageManifest>,
-) -> Result<(), MongrelKVError> {
-    let Some(m) = manifest else {
-        return Ok(());
-    };
-    if !m.layer_set.is_empty() {
-        let expected: Vec<u16> = page.layers.iter().map(|l| l.layer_id).collect();
-        if m.layer_set != expected {
-            return Err(MongrelKVError::Security(format!(
-                "manifest layer_set {:?} does not match generic_global MKKV layers {:?}",
-                m.layer_set, expected
-            )));
-        }
-    }
-    if !m.quantization.is_empty() {
-        let exp_q = if page.is_mixed_v2 {
-            "mixed_v2"
-        } else {
-            page.quant.as_str()
-        };
-        if m.quantization != exp_q {
-            return Err(MongrelKVError::Security(format!(
-                "manifest quantization '{}' does not match MKKV '{}'",
-                m.quantization, exp_q
-            )));
-        }
-    }
-    Ok(())
-}
+/// Canonical wire scope ID for K-only 1-plane MLA latent MKKV pages (`"generic_mla"`).
+pub const MKKV_SCOPE_ID_GENERIC_MLA: u8 = 9;
 #[cfg(not(target_arch = "wasm32"))]
 use rayon::prelude::*;
 use thiserror::Error;
@@ -832,10 +449,63 @@ fn read_optional_sidecar_in_dirfd(
 }
 
 #[cfg(unix)]
+fn read_open_page_file_format_bounded(
+    mut file: fs::File,
+    mkkv_max_bytes: usize,
+    hybrid_max_bytes: usize,
+    label: &str,
+) -> Result<(Vec<u8>, usize), MongrelKVError> {
+    if mkkv_max_bytes == hybrid_max_bytes {
+        let bytes = read_open_regular_file_bounded(file, mkkv_max_bytes, label)?;
+        return Ok((bytes, mkkv_max_bytes));
+    }
+    let meta = file.metadata().map_err(|err| MongrelKVError::Security(format!("I/O error on '{label}': {err}")))?;
+    if !meta.file_type().is_file() {
+        return Err(MongrelKVError::Security(format!("'{label}' is not a regular file")));
+    }
+    let mut magic = [0u8; 4];
+    let mut read = 0usize;
+    while read < magic.len() {
+        let n = file
+            .read(&mut magic[read..])
+            .map_err(|err| MongrelKVError::Security(format!("I/O error reading '{label}': {err}")))?;
+        if n == 0 {
+            break;
+        }
+        read += n;
+    }
+    let fmt = PageFormat::detect(&magic[..read])?;
+    let max_bytes = match fmt {
+        PageFormat::Mkkv => mkkv_max_bytes,
+        PageFormat::Mhsp | PageFormat::Chsp => hybrid_max_bytes,
+    };
+    if meta.len() > max_bytes as u64 {
+        return Err(MongrelKVError::Security(format!(
+            "file '{label}' size {} exceeds max_bytes={max_bytes}",
+            meta.len()
+        )));
+    }
+    if read > max_bytes {
+        return Err(MongrelKVError::Security(format!("file '{label}' exceeded max_bytes={max_bytes} while reading")));
+    }
+    let remaining_limit = ((max_bytes - read) as u64).saturating_add(1);
+    let mut buf = Vec::with_capacity(meta.len().min(max_bytes as u64) as usize);
+    buf.extend_from_slice(&magic[..read]);
+    file.take(remaining_limit)
+        .read_to_end(&mut buf)
+        .map_err(|err| MongrelKVError::Security(format!("I/O error reading '{label}': {err}")))?;
+    if buf.len() > max_bytes {
+        return Err(MongrelKVError::Security(format!("file '{label}' exceeded max_bytes={max_bytes} while reading")));
+    }
+    Ok((buf, max_bytes))
+}
+
+#[cfg(unix)]
 fn read_bundle_in_root_pinned(
     root: &Path,
     parts: &[&str],
-    max_page_bytes: usize,
+    mkkv_max_bytes: usize,
+    hybrid_max_bytes: usize,
 ) -> Result<Option<ConfinedPageBundle>, MongrelKVError> {
     let Some((parent_fd, leaf)) = open_confined_parent_dirfd(root, parts)? else {
         return Ok(None);
@@ -843,9 +513,10 @@ fn read_bundle_in_root_pinned(
     let Some(page_file) = open_leaf_in_dirfd(&parent_fd, &leaf)? else {
         return Ok(None);
     };
-    let page_bytes = read_open_regular_file_bounded(page_file, max_page_bytes, &leaf)?;
+    let (page_bytes, sidecar_max_bytes) =
+        read_open_page_file_format_bounded(page_file, mkkv_max_bytes, hybrid_max_bytes, &leaf)?;
     let manifest_json = read_optional_sidecar_in_dirfd(&parent_fd, &leaf, ".manifest.json", MAX_MANIFEST_BYTES)?;
-    let raw_bytes = read_optional_sidecar_in_dirfd(&parent_fd, &leaf, ".raw", max_page_bytes)?;
+    let raw_bytes = read_optional_sidecar_in_dirfd(&parent_fd, &leaf, ".raw", sidecar_max_bytes)?;
     Ok(Some(ConfinedPageBundle {
         page_bytes,
         manifest_json,
@@ -853,20 +524,17 @@ fn read_bundle_in_root_pinned(
     }))
 }
 
-/// Read a MongrelKV page plus its optional `.manifest.json` and `.raw` sidecars
-/// atomically relative to a single descriptor-pinned parent directory `dirfd`
-/// (`O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC` + `S_ISREG` + bounded read).
-pub fn read_confined_page_bundle_pinned(
+fn read_confined_page_bundle_format_bounded(
     page_path: &Path,
     allowed_dirs: &[PathBuf],
-    max_page_bytes: usize,
+    mkkv_max_bytes: usize,
+    hybrid_max_bytes: usize,
 ) -> Result<ConfinedPageBundle, MongrelKVError> {
     if allowed_dirs.is_empty() {
         return Err(MongrelKVError::Disabled);
     }
-    let path_str = page_path
-        .to_str()
-        .ok_or_else(|| MongrelKVError::Security("page_path is not valid UTF-8".to_string()))?;
+    let path_str =
+        page_path.to_str().ok_or_else(|| MongrelKVError::Security("page_path is not valid UTF-8".to_string()))?;
     if path_str.is_empty() {
         return Err(MongrelKVError::Validation("page_path must not be empty".to_string()));
     }
@@ -890,7 +558,9 @@ pub fn read_confined_page_bundle_pinned(
                             .to_str()
                             .ok_or_else(|| MongrelKVError::Security("relative path is not valid UTF-8".to_string()))?;
                         let parts = validate_confined_relative_components(rel_s, path_str)?;
-                        if let Some(bundle) = read_bundle_in_root_pinned(allowed, &parts, max_page_bytes)? {
+                        if let Some(bundle) =
+                            read_bundle_in_root_pinned(allowed, &parts, mkkv_max_bytes, hybrid_max_bytes)?
+                        {
                             return Ok(bundle);
                         }
                     }
@@ -903,7 +573,7 @@ pub fn read_confined_page_bundle_pinned(
 
         let parts = validate_confined_relative_components(path_str, path_str)?;
         for allowed in allowed_dirs {
-            if let Some(bundle) = read_bundle_in_root_pinned(allowed, &parts, max_page_bytes)? {
+            if let Some(bundle) = read_bundle_in_root_pinned(allowed, &parts, mkkv_max_bytes, hybrid_max_bytes)? {
                 return Ok(bundle);
             }
         }
@@ -911,8 +581,20 @@ pub fn read_confined_page_bundle_pinned(
     }
     #[cfg(not(unix))]
     {
-        mongrelkv::read_confined_page_bundle(page_path, allowed_dirs, max_page_bytes).map_err(Into::into)
+        mongrelkv::read_confined_page_bundle(page_path, allowed_dirs, mkkv_max_bytes.max(hybrid_max_bytes))
+            .map_err(Into::into)
     }
+}
+
+/// Read a MongrelKV page plus its optional `.manifest.json` and `.raw` sidecars
+/// atomically relative to a single descriptor-pinned parent directory `dirfd`
+/// (`O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC` + `S_ISREG` + bounded read).
+pub fn read_confined_page_bundle_pinned(
+    page_path: &Path,
+    allowed_dirs: &[PathBuf],
+    max_page_bytes: usize,
+) -> Result<ConfinedPageBundle, MongrelKVError> {
+    read_confined_page_bundle_format_bounded(page_path, allowed_dirs, max_page_bytes, max_page_bytes)
 }
 
 /// Lightweight wire framing summary parsed without decoding layer payloads or
@@ -940,9 +622,11 @@ pub fn parse_page_metadata(
     let format = PageFormat::detect(blob)?;
     match format {
         PageFormat::Mkkv => {
-            if blob.len() < mongrelkv::MKKV_HEADER_BYTES || blob.len() > MAX_MKKV_BLOB_BYTES {
+            let max_blob_bytes = resolve_max_mkkv_blob_bytes()?;
+            let max_decoded_bytes = resolve_max_mkkv_decoded_bytes()?;
+            if blob.len() < mongrelkv::MKKV_HEADER_BYTES || blob.len() > max_blob_bytes {
                 return Err(MongrelKVError::Validation(format!(
-                    "MKKV blob length {} outside [{}..={MAX_MKKV_BLOB_BYTES}]",
+                    "MKKV blob length {} outside [{}..={max_blob_bytes}]",
                     blob.len(),
                     mongrelkv::MKKV_HEADER_BYTES
                 )));
@@ -963,27 +647,29 @@ pub fn parse_page_metadata(
                     "MKKV n_tokens, n_kv_heads, and n_layers must be >= 1".to_string(),
                 ));
             }
-            let is_scope8 = scope_id == MKKV_SCOPE_ID_GENERIC_GLOBAL;
-            let expected_scope = if is_scope8 {
+            let scope = MongrelKvScope::from_wire_id(scope_id)?;
+            let is_dynamic_scope = scope.is_dynamic_layer_set();
+            let expected_ids = if is_dynamic_scope {
                 if strict_bolt_geometry {
-                    return Err(MongrelKVError::Validation(
-                        "MKKV scope_id 8 ('generic_global') is incompatible with strict Bolt geometry".to_string(),
-                    ));
-                }
-                if n_layers > MKKV_GENERIC_GLOBAL_MAX_LAYERS {
                     return Err(MongrelKVError::Validation(format!(
-                        "MKKV generic_global n_layers ({n_layers}) exceeds {MKKV_GENERIC_GLOBAL_MAX_LAYERS}"
+                        "MKKV scope_id {scope_id} ('{}') is incompatible with strict Bolt geometry",
+                        scope.as_str()
+                    )));
+                }
+                if n_layers > MKKV_MAX_GENERIC_LAYERS {
+                    return Err(MongrelKVError::Validation(format!(
+                        "MKKV {} n_layers ({n_layers}) exceeds {MKKV_MAX_GENERIC_LAYERS}",
+                        scope.as_str()
                     )));
                 }
                 None
             } else {
-                let scope = MongrelKvScope::from_wire_id(scope_id)?;
-                let expected_ids = scope.layer_ids();
-                if n_layers != expected_ids.len() {
+                let ids = scope.layer_ids();
+                if n_layers != ids.len() {
                     return Err(MongrelKVError::Validation(format!(
                         "MKKV scope {} expects {} layers, got {n_layers}",
                         scope.as_str(),
-                        expected_ids.len()
+                        ids.len()
                     )));
                 }
                 if strict_bolt_geometry && n_kv_heads != BOLT_KV_HEADS {
@@ -991,7 +677,7 @@ pub fn parse_page_metadata(
                         "MKKV n_kv_heads ({n_kv_heads}) != Bolt E4B ({BOLT_KV_HEADS})"
                     )));
                 }
-                Some((scope, expected_ids))
+                Some(ids)
             };
             let is_mixed_v2 = match version {
                 1 => false,
@@ -1021,6 +707,11 @@ pub fn parse_page_metadata(
             let mut prev_lid: Option<u16> = None;
             let mut expanded_fp32_bytes = 0usize;
             let mut first_head_dim = 0u32;
+            let fp32_bytes_per_el = if scope.is_k_only_mla() {
+                4usize
+            } else {
+                8usize
+            };
             for idx in 0..n_layers {
                 let (lid, head_dim, is_global, lq, k_len, v_len, ks_len, vs_len) = if !is_mixed_v2 {
                     let end = pos
@@ -1061,7 +752,7 @@ pub fn parse_page_metadata(
                             "MKKV v2 layer {lid} invalid group_size or reserved bytes"
                         )));
                     }
-                    let is_global = is_scope8 || MongrelKvScope::is_global_layer(lid);
+                    let is_global = is_dynamic_scope || MongrelKvScope::is_global_layer(lid);
                     (
                         lid,
                         hd,
@@ -1079,21 +770,23 @@ pub fn parse_page_metadata(
                 if idx == 0 {
                     first_head_dim = u32::from(head_dim);
                 }
-                if is_scope8 {
+                if is_dynamic_scope {
                     if !is_global {
                         return Err(MongrelKVError::Validation(format!(
-                            "MKKV generic_global layer {lid} requires is_global=1"
+                            "MKKV {} layer {lid} requires is_global=1",
+                            scope.as_str()
                         )));
                     }
                     if let Some(prev) = prev_lid
                         && lid <= prev
                     {
                         return Err(MongrelKVError::Validation(format!(
-                            "MKKV generic_global layer {lid} must be strictly ascending after {prev}"
+                            "MKKV {} layer {lid} must be strictly ascending after {prev}",
+                            scope.as_str()
                         )));
                     }
                     prev_lid = Some(lid);
-                } else if let Some((_, exp_ids)) = &expected_scope {
+                } else if let Some(exp_ids) = expected_ids {
                     let exp_id = exp_ids[idx];
                     if lid != exp_id {
                         return Err(MongrelKVError::Validation(format!(
@@ -1119,8 +812,9 @@ pub fn parse_page_metadata(
                         }
                     }
                 }
-                let (exp_dlen, exp_slen) = mongrelkv::mkkv::expected_layer_lengths(lq, n_tokens, n_kv_heads, head_dim)?;
-                if k_len != exp_dlen || v_len != exp_dlen || ks_len != exp_slen || vs_len != exp_slen {
+                let (exp_k_dlen, exp_v_dlen, exp_k_slen, exp_v_slen) =
+                    expected_layer_kv_lengths(scope, lq, n_tokens, n_kv_heads, head_dim)?;
+                if k_len != exp_k_dlen || v_len != exp_v_dlen || ks_len != exp_k_slen || vs_len != exp_v_slen {
                     return Err(MongrelKVError::Validation(format!(
                         "MKKV layer {lid} payload/scale byte length mismatch"
                     )));
@@ -1130,15 +824,15 @@ pub fn parse_page_metadata(
                     .and_then(|v| v.checked_mul(usize::from(head_dim)))
                     .ok_or_else(|| MongrelKVError::Validation("MKKV element count overflow".to_string()))?;
                 let layer_fp32 = n_el
-                    .checked_mul(8)
+                    .checked_mul(fp32_bytes_per_el)
                     .ok_or_else(|| MongrelKVError::Validation("MKKV FP32 size overflow".to_string()))?;
                 expanded_fp32_bytes = expanded_fp32_bytes
                     .checked_add(layer_fp32)
                     .ok_or_else(|| MongrelKVError::Validation("MKKV expanded FP32 overflow".to_string()))?;
-                if expanded_fp32_bytes > MAX_MKKV_BLOB_BYTES {
-                    return Err(MongrelKVError::Validation(
-                        "MKKV expanded FP32 size exceeds 256 MiB ceiling".to_string(),
-                    ));
+                if expanded_fp32_bytes > max_decoded_bytes {
+                    return Err(MongrelKVError::Validation(format!(
+                        "MKKV expanded FP32 size {expanded_fp32_bytes} exceeds limit {max_decoded_bytes}"
+                    )));
                 }
                 let payload_span = k_len
                     .checked_add(v_len)
@@ -1413,22 +1107,20 @@ pub fn load_and_verify_page(
         return Err(MongrelKVError::Security("page_path contains embedded NUL byte".to_string()));
     }
 
-    let max_blob = MAX_MKKV_BLOB_BYTES.max(MAX_HYBRID_PAGE_BYTES);
-    let bundle = read_confined_page_bundle_pinned(&request.page_path, &config.allowed_page_dirs, max_blob)?;
+    let mkkv_max_blob = resolve_max_mkkv_blob_bytes()?;
+    let bundle = read_confined_page_bundle_format_bounded(
+        &request.page_path,
+        &config.allowed_page_dirs,
+        mkkv_max_blob,
+        MAX_HYBRID_PAGE_BYTES,
+    )?;
     let manifest: Option<MemoryPageManifest> = match bundle.manifest_json {
         Some(bytes) => Some(parse_manifest_json(&bytes)?),
         None => None,
     };
 
     let effective_policy = build_effective_policy(&config.security_policy, request)?;
-    verify_loaded_bytes(
-        &bundle.page_bytes,
-        manifest,
-        bundle.raw_bytes.as_deref(),
-        request,
-        config,
-        &effective_policy,
-    )
+    verify_loaded_bytes(&bundle.page_bytes, manifest, bundle.raw_bytes.as_deref(), request, config, &effective_policy)
 }
 
 /// Verify an already-loaded byte buffer using the server's security policy merged
@@ -1454,8 +1146,7 @@ pub fn verify_page_bytes_for_cache(
 ) -> Result<(VerifiedMongrelKVPage, u32), MongrelKVError> {
     let effective_policy = build_effective_policy(&config.security_policy, request)?;
     let crc32 = crc32_ieee(blob);
-    let verified =
-        verify_loaded_bytes_inner(blob, Some(crc32), None, None, None, request, config, &effective_policy)?;
+    let verified = verify_loaded_bytes_inner(blob, Some(crc32), None, None, None, request, config, &effective_policy)?;
     Ok((verified, crc32))
 }
 
@@ -1564,12 +1255,13 @@ fn verify_cached_page_inner(
 
     match &cached.payload {
         VerifiedMongrelKVPayload::Mkkv(page) | VerifiedMongrelKVPayload::MkkvGenericGlobal(page) => {
-            let is_generic_global = matches!(cached.payload, VerifiedMongrelKVPayload::MkkvGenericGlobal(_));
             if config.strict_bolt_geometry {
-                if is_generic_global {
-                    return Err(MongrelKVError::Validation(
-                        "MKKV scope_id 8 ('generic_global') is incompatible with strict Bolt geometry".to_string(),
-                    ));
+                if page.scope.is_dynamic_layer_set() {
+                    return Err(MongrelKVError::Validation(format!(
+                        "MKKV scope_id {} ('{}') is incompatible with strict Bolt geometry",
+                        page.scope.to_wire_id(),
+                        page.scope.as_str()
+                    )));
                 }
                 if page.n_kv_heads != BOLT_KV_HEADS {
                     return Err(MongrelKVError::Validation(format!(
@@ -1596,18 +1288,11 @@ fn verify_cached_page_inner(
                 &policy_for_remaining,
                 manifest_for_remaining.as_ref(),
                 None,
-                if is_generic_global {
-                    None
-                } else {
-                    Some(page.as_ref())
-                },
+                Some(page.as_ref()),
                 None,
                 request.system_prompt_sha256.as_deref(),
                 request.base_fingerprint.as_deref(),
             )?;
-            if is_generic_global {
-                verify_generic_global_manifest(page.as_ref(), cached.manifest.as_ref())?;
-            }
             let origin_tag;
             let page_refs: Vec<&str> = if captured_token_origin != 0 {
                 origin_tag = format!("origin:{captured_token_origin}");
@@ -1925,8 +1610,13 @@ impl MongrelKVAdmissionCache {
             None
         };
 
-        let max_blob = MAX_MKKV_BLOB_BYTES.max(MAX_HYBRID_PAGE_BYTES);
-        let bundle = read_confined_page_bundle_pinned(&request.page_path, &config.allowed_page_dirs, max_blob)?;
+        let mkkv_max_blob = resolve_max_mkkv_blob_bytes()?;
+        let bundle = read_confined_page_bundle_format_bounded(
+            &request.page_path,
+            &config.allowed_page_dirs,
+            mkkv_max_blob,
+            MAX_HYBRID_PAGE_BYTES,
+        )?;
         let page_crc32 = crc32_ieee(&bundle.page_bytes);
         let page_sha256 = sha256_hex(&bundle.page_bytes);
         let manifest_sha256 = bundle.manifest_json.as_deref().map(sha256_hex);
@@ -2118,8 +1808,8 @@ fn verify_loaded_bytes_inner(
 
     match format {
         PageFormat::Mkkv => {
-            let (page, scope_id) = decode_mkkv_with_scope8(blob, config.strict_bolt_geometry)?;
-            let is_generic_global = scope_id == MKKV_SCOPE_ID_GENERIC_GLOBAL;
+            let page = decode_mkkv_with_options(blob, config.strict_bolt_geometry)?;
+            let is_generic_global = page.scope == MongrelKvScope::GenericGlobal;
             verify_page_security_prehashed(
                 blob,
                 precomputed_crc32,
@@ -2127,18 +1817,11 @@ fn verify_loaded_bytes_inner(
                 effective_policy,
                 manifest.as_ref(),
                 raw_sidecar,
-                if is_generic_global {
-                    None
-                } else {
-                    Some(&page)
-                },
+                Some(&page),
                 None,
                 request.system_prompt_sha256.as_deref(),
                 request.base_fingerprint.as_deref(),
             )?;
-            if is_generic_global {
-                verify_generic_global_manifest(&page, manifest.as_ref())?;
-            }
             let n_tokens = page.n_tokens;
             if n_tokens == 0 {
                 return Err(MongrelKVError::Validation("MKKV page has n_tokens == 0".to_string()));
@@ -2655,14 +2338,23 @@ fn dequant_mkkv_slice_into<T: PackElem>(
                 let s_bits = u16::from_le_bytes(sb);
                 let scale = f16_bits_to_f32_finite(s_bits)?;
                 for (bi, &packed) in grp.iter().enumerate() {
-                    let lo = ((packed as i8) << 4) >> 4;
-                    let hi = (packed as i8) >> 4;
-                    out_grp[bi * 2] = T::from_finite_f32(f32::from(lo) * scale)?;
-                    out_grp[bi * 2 + 1] = T::from_finite_f32(f32::from(hi) * scale)?;
+                    // Zero-borrow offset-8 bijection (packed ^ 0x88 -> unsigned [0, 15] - 8 == signed [-8, 7]).
+                    let u = packed ^ 0x88u8;
+                    let lo = i32::from(u & 0x0F) - 8;
+                    let hi = i32::from(u >> 4) - 8;
+                    out_grp[bi * 2] = T::from_finite_f32((lo as f32) * scale)?;
+                    out_grp[bi * 2 + 1] = T::from_finite_f32((hi as f32) * scale)?;
                 }
             }
             Ok(())
         },
+        KvQuantKind::KInt8VInt4Group32Fwht
+        | KvQuantKind::KInt4VInt4Group32Fwht
+        | KvQuantKind::MlaInt4Group32Fwht
+        | KvQuantKind::MlaInt4Group32FwhtB512 => Err(MongrelKVError::Validation(format!(
+            "MKKV quant '{}' is a composite/FWHT layer quant and must be dispatched per plane",
+            quant.as_str()
+        ))),
     }
 }
 
@@ -2707,9 +2399,6 @@ fn fused_dequant_pack_mkkv_layer_slice<T: PackElem>(
     let token_kv_elems = n_kv_heads
         .checked_mul(head_dim)
         .ok_or_else(|| MongrelKVError::Validation("KV element count overflow".to_string()))?;
-    let total_elems = n_tokens
-        .checked_mul(token_kv_elems)
-        .ok_or_else(|| MongrelKVError::Validation("KV tensor size overflow".to_string()))?;
     let row_stride = token_kv_elems
         .checked_mul(2)
         .ok_or_else(|| MongrelKVError::Validation("KV row stride overflow".to_string()))?;
@@ -2717,72 +2406,73 @@ fn fused_dequant_pack_mkkv_layer_slice<T: PackElem>(
         .checked_mul(row_stride)
         .ok_or_else(|| MongrelKVError::Validation("packed KV size overflow".to_string()))?;
 
-    let (head_data_bytes, head_scale_bytes) = match eff_quant {
-        KvQuantKind::Bf16 => {
-            let exp_bytes = total_elems
-                .checked_mul(2)
-                .ok_or_else(|| MongrelKVError::Validation("MKKV bf16 size overflow".to_string()))?;
-            if layer.k_data.len() != exp_bytes
-                || layer.v_data.len() != exp_bytes
-                || !layer.k_scales_f16.is_empty()
-                || !layer.v_scales_f16.is_empty()
-            {
-                return Err(MongrelKVError::GeometryMismatch("MKKV bf16 buffer length mismatch".to_string()));
-            }
-            (head_dim * 2, 0usize)
-        },
-        KvQuantKind::Int8Group32 => {
-            if !head_dim.is_multiple_of(32) {
-                return Err(MongrelKVError::Validation("MKKV int8_g32 head_dim must be divisible by 32".to_string()));
-            }
-            let exp_scales = (total_elems / 32) * 2;
-            if layer.k_data.len() != total_elems
-                || layer.v_data.len() != total_elems
-                || layer.k_scales_f16.len() != exp_scales
-                || layer.v_scales_f16.len() != exp_scales
-            {
-                return Err(MongrelKVError::GeometryMismatch("MKKV int8_g32 buffer length mismatch".to_string()));
-            }
-            (head_dim, (head_dim / 32) * 2)
-        },
-        KvQuantKind::Int4Group32 => {
-            if !head_dim.is_multiple_of(32) {
-                return Err(MongrelKVError::Validation("MKKV int4_g32 head_dim must be divisible by 32".to_string()));
-            }
-            let exp_data = total_elems / 2;
-            let exp_scales = (total_elems / 32) * 2;
-            if layer.k_data.len() != exp_data
-                || layer.v_data.len() != exp_data
-                || layer.k_scales_f16.len() != exp_scales
-                || layer.v_scales_f16.len() != exp_scales
-            {
-                return Err(MongrelKVError::GeometryMismatch("MKKV int4_g32 buffer length mismatch".to_string()));
-            }
-            (head_dim / 2, (head_dim / 32) * 2)
+    let n_tokens_u32 =
+        u32::try_from(n_tokens).map_err(|_| MongrelKVError::Validation("MKKV n_tokens overflows u32".to_string()))?;
+    let n_kv_heads_u16 = u16::try_from(n_kv_heads)
+        .map_err(|_| MongrelKVError::Validation("MKKV n_kv_heads overflows u16".to_string()))?;
+
+    let (k_quant, v_quant, v_needs_fwht) = match eff_quant {
+        KvQuantKind::Bf16 => (KvQuantKind::Bf16, KvQuantKind::Bf16, false),
+        KvQuantKind::Int8Group32 => (KvQuantKind::Int8Group32, KvQuantKind::Int8Group32, false),
+        KvQuantKind::Int4Group32 => (KvQuantKind::Int4Group32, KvQuantKind::Int4Group32, false),
+        KvQuantKind::KInt8VInt4Group32Fwht => (KvQuantKind::Int8Group32, KvQuantKind::Int4Group32, true),
+        KvQuantKind::KInt4VInt4Group32Fwht => (KvQuantKind::Int4Group32, KvQuantKind::Int4Group32, true),
+        KvQuantKind::MlaInt4Group32Fwht | KvQuantKind::MlaInt4Group32FwhtB512 => {
+            return Err(MongrelKVError::UnsupportedArchitecture(format!(
+                "MKKV layer {} quant '{}' is K-only MLA and unsupported by uzu-engine AttentionState",
+                layer.layer_id,
+                eff_quant.as_str()
+            )));
         },
     };
+    let (exp_k_data, exp_v_data, exp_k_scales, exp_v_scales) = expected_layer_kv_lengths(
+        MongrelKvScope::GenericGlobal,
+        eff_quant,
+        n_tokens_u32,
+        n_kv_heads_u16,
+        layer.head_dim,
+    )?;
+    if layer.k_data.len() != exp_k_data
+        || layer.v_data.len() != exp_v_data
+        || layer.k_scales_f16.len() != exp_k_scales
+        || layer.v_scales_f16.len() != exp_v_scales
+    {
+        return Err(MongrelKVError::GeometryMismatch(format!("MKKV {} buffer length mismatch", eff_quant.as_str())));
+    }
+    let plane_head_stride = |plane_q: KvQuantKind| -> (usize, usize) {
+        match plane_q {
+            KvQuantKind::Bf16 => (head_dim * 2, 0usize),
+            KvQuantKind::Int8Group32 => (head_dim, (head_dim / 32) * 2),
+            KvQuantKind::Int4Group32 => (head_dim / 2, (head_dim / 32) * 2),
+            _ => unreachable!("plane_q is always a single-plane storage quant"),
+        }
+    };
+    let (k_head_data_bytes, k_head_scale_bytes) = plane_head_stride(k_quant);
+    let (v_head_data_bytes, v_head_scale_bytes) = plane_head_stride(v_quant);
     if slice_tokens == 0 {
         return Ok(Vec::new());
     }
-    let tok_data_bytes = n_kv_heads * head_data_bytes;
-    let tok_scale_bytes = n_kv_heads * head_scale_bytes;
+    let k_tok_data_bytes = n_kv_heads * k_head_data_bytes;
+    let k_tok_scale_bytes = n_kv_heads * k_head_scale_bytes;
+    let v_tok_data_bytes = n_kv_heads * v_head_data_bytes;
+    let v_tok_scale_bytes = n_kv_heads * v_head_scale_bytes;
 
     let mut packed = vec![T::zero(); total_packed];
     let process_token = |rel_t: usize, row: &mut [T]| -> Result<(), MongrelKVError> {
         let t = slice_start + rel_t;
         let (k_dst, v_dst) = row.split_at_mut(token_kv_elems);
-        let d_off = t * tok_data_bytes;
-        let s_off = t * tok_scale_bytes;
+        let kd_off = t * k_tok_data_bytes;
+        let ks_off = t * k_tok_scale_bytes;
 
         if let Some(plan) = rope_plan {
             let mut head_f32 = vec![0.0f32; head_dim];
             for h in 0..n_kv_heads {
-                let hd_off = d_off + h * head_data_bytes;
-                let hs_off = s_off + h * head_scale_bytes;
+                let hd_off = kd_off + h * k_head_data_bytes;
+                let hs_off = ks_off + h * k_head_scale_bytes;
                 dequant_mkkv_slice_into(
-                    &layer.k_data[hd_off..hd_off + head_data_bytes],
-                    &layer.k_scales_f16[hs_off..hs_off + head_scale_bytes],
-                    eff_quant,
+                    &layer.k_data[hd_off..hd_off + k_head_data_bytes],
+                    &layer.k_scales_f16[hs_off..hs_off + k_head_scale_bytes],
+                    k_quant,
                     &mut head_f32,
                 )?;
                 plan.apply_head(&mut head_f32)?;
@@ -2793,19 +2483,36 @@ fn fused_dequant_pack_mkkv_layer_slice<T: PackElem>(
             }
         } else {
             dequant_mkkv_slice_into(
-                &layer.k_data[d_off..d_off + tok_data_bytes],
-                &layer.k_scales_f16[s_off..s_off + tok_scale_bytes],
-                eff_quant,
+                &layer.k_data[kd_off..kd_off + k_tok_data_bytes],
+                &layer.k_scales_f16[ks_off..ks_off + k_tok_scale_bytes],
+                k_quant,
                 k_dst,
             )?;
         }
 
-        dequant_mkkv_slice_into(
-            &layer.v_data[d_off..d_off + tok_data_bytes],
-            &layer.v_scales_f16[s_off..s_off + tok_scale_bytes],
-            eff_quant,
-            v_dst,
-        )
+        let vd_off = t * v_tok_data_bytes;
+        let vs_off = t * v_tok_scale_bytes;
+        if v_needs_fwht {
+            let mut v_f32 = vec![0.0f32; token_kv_elems];
+            dequant_mkkv_slice_into(
+                &layer.v_data[vd_off..vd_off + v_tok_data_bytes],
+                &layer.v_scales_f16[vs_off..vs_off + v_tok_scale_bytes],
+                v_quant,
+                &mut v_f32,
+            )?;
+            fwht_f32_rows_in_place(&mut v_f32, head_dim)?;
+            for (&val, out) in v_f32.iter().zip(v_dst.iter_mut()) {
+                *out = T::from_finite_f32(val)?;
+            }
+            Ok(())
+        } else {
+            dequant_mkkv_slice_into(
+                &layer.v_data[vd_off..vd_off + v_tok_data_bytes],
+                &layer.v_scales_f16[vs_off..vs_off + v_tok_scale_bytes],
+                v_quant,
+                v_dst,
+            )
+        }
     };
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -3410,6 +3117,12 @@ pub fn validate_verified_against_transformer<B: Backend>(
 ) -> Result<(), MongrelKVError> {
     match &verified.payload {
         VerifiedMongrelKVPayload::Mkkv(page) | VerifiedMongrelKVPayload::MkkvGenericGlobal(page) => {
+            if page.scope.is_k_only_mla() {
+                return Err(MongrelKVError::UnsupportedArchitecture(
+                    "MKKV generic_mla (scope_id=9) K-only MLA pages are not supported by uzu-engine AttentionState"
+                        .to_string(),
+                ));
+            }
             let pos_offset = verified.pos_offset;
             let n_tokens = page.n_tokens;
             let owned_map = validate_transformer_layout(transformer, max_context_length, pos_offset, n_tokens)?;
@@ -3417,6 +3130,27 @@ pub fn validate_verified_against_transformer<B: Backend>(
             let delta_pos = i128::from(pos_offset) - i128::from(verified.captured_token_origin);
             let mut page_layers = BTreeMap::new();
             for layer in &page.layers {
+                let eff_q = layer.effective_quant(page.quant);
+                if matches!(eff_q, KvQuantKind::MlaInt4Group32Fwht | KvQuantKind::MlaInt4Group32FwhtB512) {
+                    return Err(MongrelKVError::UnsupportedArchitecture(format!(
+                        "MKKV layer {} quant '{}' is K-only MLA and unsupported by uzu-engine AttentionState",
+                        layer.layer_id,
+                        eff_q.as_str()
+                    )));
+                }
+                let (exp_kd, exp_vd, exp_ks, exp_vs) =
+                    expected_layer_kv_lengths(page.scope, eff_q, page.n_tokens, page.n_kv_heads, layer.head_dim)?;
+                if layer.k_data.len() != exp_kd
+                    || layer.v_data.len() != exp_vd
+                    || layer.k_scales_f16.len() != exp_ks
+                    || layer.v_scales_f16.len() != exp_vs
+                {
+                    return Err(MongrelKVError::GeometryMismatch(format!(
+                        "MKKV layer {} payload/scale byte lengths do not match quant '{}'",
+                        layer.layer_id,
+                        eff_q.as_str()
+                    )));
+                }
                 let lid = u32::from(layer.layer_id);
                 if page_layers.insert(lid, layer).is_some() {
                     return Err(MongrelKVError::Validation(format!("duplicate MKKV layer_id {lid}")));
@@ -3730,6 +3464,11 @@ fn stage_mkkv_hydration<B: Backend>(
     verified: &VerifiedMongrelKVPage,
     page: &MkkvPage,
 ) -> Result<StagedHydration, MongrelKVError> {
+    if page.scope.is_k_only_mla() {
+        return Err(MongrelKVError::UnsupportedArchitecture(
+            "MKKV generic_mla (scope_id=9) K-only MLA pages are not supported by uzu-engine AttentionState".to_string(),
+        ));
+    }
     let pos_offset = verified.pos_offset;
     let n_tokens = page.n_tokens;
     let owned_map = validate_transformer_layout(transformer, max_context_length, pos_offset, n_tokens)?;
@@ -4560,7 +4299,8 @@ async fn try_hydrate_from_gpu_cache<B: Backend>(
     {
         let states = state.states();
         for layer in &cached.attention_layers {
-            let Some(attn_state) = (states[layer.state_id].mixer.as_ref() as &dyn Any).downcast_ref::<AttentionState<B>>()
+            let Some(attn_state) =
+                (states[layer.state_id].mixer.as_ref() as &dyn Any).downcast_ref::<AttentionState<B>>()
             else {
                 return Ok(None);
             };
@@ -4610,7 +4350,8 @@ async fn try_hydrate_from_gpu_cache<B: Backend>(
             }
         }
         for layer in &cached.deltanet_layers {
-            let Some(delta_state) = (states[layer.state_id].mixer.as_ref() as &dyn Any).downcast_ref::<DeltaNetState<B>>()
+            let Some(delta_state) =
+                (states[layer.state_id].mixer.as_ref() as &dyn Any).downcast_ref::<DeltaNetState<B>>()
             else {
                 return Ok(None);
             };
@@ -4661,9 +4402,7 @@ async fn try_hydrate_from_gpu_cache<B: Backend>(
         let mut command_buffer = match context.create_command_buffer(Some("mongrelkv_gpu_cache_hydrate"), None) {
             Ok(cb) => cb,
             Err(err) => {
-                return Err(MongrelKVError::Backend(format!(
-                    "failed to create GPU cache command buffer: {err:?}"
-                )));
+                return Err(MongrelKVError::Backend(format!("failed to create GPU cache command buffer: {err:?}")));
             },
         };
 
@@ -4889,7 +4628,9 @@ async fn commit_staged_hydration_inner<B: Backend>(
         let mixer_state = state.states_mut()[layer.state_id].mixer.as_mut();
         let delta_state =
             (mixer_state as &mut dyn Any).downcast_mut::<DeltaNetState<B>>().expect("validated DeltaNetState");
-        if let Err(err) = delta_state.encode_hydrate(&layer.conv_state_cd, &layer.ssm_state_nv_dv_dk, &mut command_buffer) {
+        if let Err(err) =
+            delta_state.encode_hydrate(&layer.conv_state_cd, &layer.ssm_state_nv_dv_dk, &mut command_buffer)
+        {
             drop(command_buffer);
             scrub_partial_hydration_buffers(
                 context,
