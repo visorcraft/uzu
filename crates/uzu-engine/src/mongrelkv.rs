@@ -204,11 +204,19 @@ fn decode_mkkv_with_scope8(
     );
     #[cfg(not(target_pointer_width = "64"))]
     let (default_decoded, hard_blob, hard_decoded) = (usize::MAX, usize::MAX, usize::MAX);
+    let format_cap_hint = |var_name: &str, required: usize, hard_max: usize| -> String {
+        if required > hard_max {
+            format!("exceeds hard maximum {hard_max} bytes")
+        } else {
+            format!("set {var_name} to at least {required} to override")
+        }
+    };
     let max_blob_bytes = resolve_limit("MONGRELKV_MAX_BLOB_BYTES", default_blob, hard_blob)?;
     let max_decoded_bytes = resolve_limit("MONGRELKV_MAX_DECODED_BYTES", default_decoded, hard_decoded)?;
     if blob.len() > max_blob_bytes {
+        let hint = format_cap_hint("MONGRELKV_MAX_BLOB_BYTES", blob.len(), hard_blob);
         return Err(MongrelKVError::Validation(format!(
-            "MKKV blob length {} exceeds limit {max_blob_bytes} (set MONGRELKV_MAX_BLOB_BYTES to override)",
+            "MKKV blob length {} exceeds limit {max_blob_bytes} ({hint})",
             blob.len()
         )));
     }
@@ -256,7 +264,7 @@ fn decode_mkkv_with_scope8(
     let mut pos = mongrelkv::MKKV_HEADER_BYTES;
     let mut prev_lid: Option<u16> = None;
     let mut expanded_fp32_bytes = 0usize;
-    let mut layers = Vec::with_capacity(n_layers);
+    let mut layer_specs = Vec::with_capacity(n_layers);
     for idx in 0..n_layers {
         let (layer_id, head_dim, lq, k_len, v_len, ks_len, vs_len) = if !is_mixed_v2 {
             let end = pos
@@ -336,12 +344,7 @@ fn decode_mkkv_with_scope8(
         expanded_fp32_bytes = expanded_fp32_bytes
             .checked_add(layer_fp32)
             .ok_or_else(|| MongrelKVError::Validation("MKKV expanded FP32 overflow".to_string()))?;
-        if expanded_fp32_bytes > max_decoded_bytes {
-            return Err(MongrelKVError::Validation(format!(
-                "MKKV expanded FP32 size {expanded_fp32_bytes} exceeds limit {max_decoded_bytes} (set MONGRELKV_MAX_DECODED_BYTES to override)"
-            )));
-        }
-        let take = |cursor: &mut usize, len: usize| -> Result<Vec<u8>, MongrelKVError> {
+        let take_slice = |cursor: &mut usize, len: usize| -> Result<&[u8], MongrelKVError> {
             let end = cursor
                 .checked_add(len)
                 .ok_or_else(|| MongrelKVError::Validation("MKKV slice overflow".to_string()))?;
@@ -349,26 +352,40 @@ fn decode_mkkv_with_scope8(
                 .get(*cursor..end)
                 .ok_or_else(|| MongrelKVError::Validation("MKKV truncated payload".to_string()))?;
             *cursor = end;
-            Ok(sl.to_vec())
+            Ok(sl)
         };
-        let layer = MkkvLayer {
-            layer_id,
-            head_dim,
-            is_global: true,
-            quant: is_mixed_v2.then_some(lq),
-            k_data: take(&mut pos, k_len)?,
-            v_data: take(&mut pos, v_len)?,
-            k_scales_f16: take(&mut pos, ks_len)?,
-            v_scales_f16: take(&mut pos, vs_len)?,
-        };
-        validate_mkkv_layer_wire_numeric(&layer, page_quant, n_tokens, n_kv_heads)?;
-        layers.push(layer);
+        let k_data = take_slice(&mut pos, k_len)?;
+        let v_data = take_slice(&mut pos, v_len)?;
+        let k_scales_f16 = take_slice(&mut pos, ks_len)?;
+        let v_scales_f16 = take_slice(&mut pos, vs_len)?;
+        layer_specs.push((layer_id, head_dim, lq, k_data, v_data, k_scales_f16, v_scales_f16));
     }
     if pos != blob.len() {
         return Err(MongrelKVError::Validation(format!(
             "MKKV trailing bytes after payload: {}",
             blob.len() - pos
         )));
+    }
+    if expanded_fp32_bytes > max_decoded_bytes {
+        let hint = format_cap_hint("MONGRELKV_MAX_DECODED_BYTES", expanded_fp32_bytes, hard_decoded);
+        return Err(MongrelKVError::Validation(format!(
+            "MKKV expanded FP32 size {expanded_fp32_bytes} exceeds limit {max_decoded_bytes} ({hint})"
+        )));
+    }
+    let mut layers = Vec::with_capacity(n_layers);
+    for (layer_id, head_dim, lq, k_data, v_data, k_scales_f16, v_scales_f16) in layer_specs {
+        let layer = MkkvLayer {
+            layer_id,
+            head_dim,
+            is_global: true,
+            quant: is_mixed_v2.then_some(lq),
+            k_data: k_data.to_vec(),
+            v_data: v_data.to_vec(),
+            k_scales_f16: k_scales_f16.to_vec(),
+            v_scales_f16: v_scales_f16.to_vec(),
+        };
+        validate_mkkv_layer_wire_numeric(&layer, page_quant, n_tokens, n_kv_heads)?;
+        layers.push(layer);
     }
     Ok((
         MkkvPage {
