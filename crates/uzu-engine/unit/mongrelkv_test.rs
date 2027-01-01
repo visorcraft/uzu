@@ -3295,6 +3295,29 @@ fn build_pure_gqa_transformer(
     head_dim: u32,
     max_seq: u32,
 ) -> Transformer<Cpu> {
+    build_pure_gqa_transformer_with_rope_theta(
+        dir,
+        context,
+        num_layers,
+        num_heads,
+        num_groups,
+        head_dim,
+        max_seq,
+        1_000_000.0,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_pure_gqa_transformer_with_rope_theta(
+    dir: &Path,
+    context: &<Cpu as Backend>::Context,
+    num_layers: u32,
+    num_heads: u32,
+    num_groups: u32,
+    head_dim: u32,
+    max_seq: u32,
+    rope_theta: f32,
+) -> Transformer<Cpu> {
     let model_dim = 64u32;
     let hidden_dim = 64u32;
     let mut st = SafetensorsBuilder::new();
@@ -3325,11 +3348,11 @@ fn build_pure_gqa_transformer(
             600 + layer_idx as u64,
         );
     }
-    let st_path = dir.join(format!("pure_gqa_{num_layers}l.safetensors"));
+    let st_path = dir.join(format!("pure_gqa_{num_layers}l_t{}.safetensors", rope_theta.to_bits()));
     st.write_to(&st_path);
 
     let layer_configs: Vec<TransformerLayerConfig> = (0..num_layers)
-        .map(|_| make_attention_layer_config(num_heads, num_groups, head_dim, None, 1_000_000.0, max_seq))
+        .map(|_| make_attention_layer_config(num_heads, num_groups, head_dim, None, rope_theta, max_seq))
         .collect();
     let config = TransformerConfig {
         layer_configs: layer_configs.into_boxed_slice(),
@@ -3839,6 +3862,7 @@ fn test_wave3_scope8_zero_alloc_validation_hoisted_kernel_and_gpu_cache() {
     }
     let st3 = caches.stats();
     assert_eq!(st3.gpu_cache_entries, 2, "GPU hydrated cache must enforce max_entries LRU eviction");
+    assert_eq!(st3.gpu_cache_evictions, 1, "GPU hydrated cache must track LRU evictions");
     assert_eq!(st3.prepare_kernel_builds, 1, "hoisted kernel must remain 1 across all requests");
 }
 
@@ -4062,4 +4086,951 @@ fn test_v120_fwht_e2e_hydration_and_generic_mla_fail_closed() {
         ));
         assert_eq!(state.context_length(), 0);
     }
+}
+
+#[uzu_test]
+fn test_default_gpu_hydrated_cache_2gib_and_eviction_tracking() {
+    assert_eq!(
+        super::DEFAULT_GPU_HYDRATED_CACHE_MAX_BYTES,
+        2 * 1024 * 1024 * 1024,
+        "DEFAULT_GPU_HYDRATED_CACHE_MAX_BYTES must be 2 GiB"
+    );
+    assert_eq!(super::DEFAULT_GPU_HYDRATED_CACHE_MAX_ENTRIES, 16);
+
+    let dir = tempfile::tempdir().unwrap();
+    let context = block_on(<Cpu as Backend>::Context::new()).unwrap();
+    let transformer = build_pure_gqa_transformer(dir.path(), &context, 2, 2, 2, 64, 128);
+    let caches = super::MongrelKVModelCaches::<Cpu>::with_gpu_limits(2, 16 * 1024 * 1024);
+    let cfg = MongrelKVConfig::default();
+
+    for seed in [7100u64, 7200, 7300, 7400] {
+        let blob = build_scope8_mkkv_v2_page(4, 2, 64, &[0, 1], &[KvQuantKind::Bf16; 2], seed);
+        let verified = super::verify_page_bytes(&blob, None, None, &MongrelKVRequest::default(), &cfg).unwrap();
+        let mut state = transformer.create_empty_state(Some(128), &context).unwrap();
+        block_on(super::hydrate_verified_into_transformer_with_caches_for_test(
+            &transformer,
+            &mut state,
+            &context,
+            false,
+            Some(128),
+            &verified,
+            &caches,
+        ))
+        .unwrap();
+    }
+    let st = caches.stats();
+    assert_eq!(st.gpu_cache_entries, 2);
+    assert_eq!(st.gpu_cache_misses, 4);
+    assert_eq!(st.gpu_cache_evictions, 2);
+    assert!(st.gpu_cache_bytes > 0);
+
+    caches.invalidate_gpu_cache();
+    let st_cleared = caches.stats();
+    assert_eq!(st_cleared.gpu_cache_entries, 0);
+    assert_eq!(st_cleared.gpu_cache_bytes, 0);
+    assert_eq!(st_cleared.gpu_cache_evictions, 2);
+}
+
+#[cfg(unix)]
+#[uzu_test]
+fn test_stat_verified_hydrated_first_fast_path_zero_reread_and_invalidation() {
+    let dir = tempfile::tempdir().unwrap();
+    let context = block_on(<Cpu as Backend>::Context::new()).unwrap();
+    let transformer = build_pure_gqa_transformer(dir.path(), &context, 2, 2, 2, 64, 128);
+
+    let page_path = dir.path().join("doc_fast.mkkv");
+    let raw_path = dir.path().join("doc_fast.mkkv.raw");
+    let manifest_path = dir.path().join("doc_fast.mkkv.manifest.json");
+
+    let blob_a = build_scope8_mkkv_v2_page(4, 2, 64, &[0, 1], &[KvQuantKind::Int8Group32, KvQuantKind::Bf16], 8500);
+    let blob_a2 = build_scope8_mkkv_v2_page(4, 2, 64, &[0, 1], &[KvQuantKind::Int8Group32, KvQuantKind::Bf16], 8600);
+    assert_eq!(blob_a.len(), blob_a2.len(), "blob_a and blob_a2 must have identical size for same-size tamper tests");
+    let blob_b = build_scope8_mkkv_v2_page(6, 2, 64, &[0, 1], &[KvQuantKind::Bf16, KvQuantKind::Bf16], 8700);
+
+    let raw_a = b"raw-fast-path-doc-alpha".to_vec();
+    let raw_a2 = b"raw-fast-path-doc-gamma".to_vec();
+    let raw_b = b"raw-fast-path-doc-beta-longer".to_vec();
+    let hmac_key = vec![0x5Au8; 32];
+    let sys_sha = sha256_hex(b"system-prompt-fast");
+
+    let write_signed_bundle = |blob: &[u8], raw: &[u8], valid_to: i64| {
+        let mut m = MemoryPageManifest {
+            content_hash: sha256_hex(raw),
+            checksum: compute_combined_page_checksum(raw, Some(blob)),
+            system_prompt_sha256: Some(sys_sha.clone()),
+            valid_from_ts: 1_000,
+            valid_to_ts: valid_to,
+            ..MemoryPageManifest::default()
+        };
+        m.sign_hmac(&hmac_key).unwrap();
+        fs::write(&page_path, blob).unwrap();
+        fs::write(&raw_path, raw).unwrap();
+        fs::write(&manifest_path, serde_json::to_vec(&m).unwrap()).unwrap();
+    };
+
+    write_signed_bundle(&blob_a, &raw_a, 5_000);
+
+    let mut cfg = MongrelKVConfig {
+        allowed_page_dirs: vec![dir.path().to_path_buf()],
+        immutable_page_cache: false,
+        strict_disk_reverify: false,
+        ..MongrelKVConfig::default()
+    };
+    cfg.security_policy.require_manifest = true;
+    cfg.security_policy.require_checksum = true;
+    cfg.security_policy.manifest_hmac_key = Some(hmac_key.clone());
+    cfg.security_policy.current_unix_ts = Some(2_000);
+    cfg.security_policy.expected_system_prompt_sha256 = Some(sys_sha.clone());
+
+    let admission_cache = super::MongrelKVAdmissionCache::new();
+    let model_caches = super::MongrelKVModelCaches::<Cpu>::new();
+
+    let req_a = MongrelKVRequest {
+        page_path: page_path.clone(),
+        expected_crc32: Some(crc32_ieee(&blob_a)),
+        expected_sha256: Some(sha256_hex(&blob_a)),
+        system_prompt_sha256: Some(sys_sha.clone()),
+        ..MongrelKVRequest::default()
+    };
+
+    // 1. Cold hydrate populates path_meta, digest_cache, and GPU hydrated cache.
+    let mut s1 = transformer.create_empty_state(Some(128), &context).unwrap();
+    let rep1 = block_on(super::hydrate_mongrelkv_from_path_with_caches(
+        &transformer,
+        &mut s1,
+        &context,
+        false,
+        Some(128),
+        &req_a,
+        &cfg,
+        &admission_cache,
+        &model_caches,
+    ))
+    .unwrap();
+    assert_eq!(rep1.n_tokens, 4);
+    let ast1 = admission_cache.stats();
+    let mst1 = model_caches.stats();
+    assert_eq!(ast1.disk_reads, 1);
+    assert_eq!(ast1.stat_path_misses, 1);
+    assert_eq!(ast1.stat_path_hits, 0);
+    assert_eq!(ast1.path_meta_entries, 1);
+    assert_eq!(mst1.gpu_cache_misses, 1);
+    assert_eq!(mst1.gpu_cache_hits, 0);
+    let kv_a_l0 = snapshot_attn_kv_bytes(&context, &s1, 0, 4);
+    let kv_a_l1 = snapshot_attn_kv_bytes(&context, &s1, 1, 4);
+
+    // 2. Warm hydrated-first hit: ZERO disk reads, ZERO digest hits, served directly from GPU cache!
+    let mut s2 = transformer.create_empty_state(Some(128), &context).unwrap();
+    let rep2 = block_on(super::hydrate_mongrelkv_from_path_with_caches(
+        &transformer,
+        &mut s2,
+        &context,
+        false,
+        Some(128),
+        &req_a,
+        &cfg,
+        &admission_cache,
+        &model_caches,
+    ))
+    .unwrap();
+    assert_eq!(rep2.page_sha256, rep1.page_sha256);
+    assert_eq!(rep2.isolation_salt, rep1.isolation_salt);
+    let ast2 = admission_cache.stats();
+    let mst2 = model_caches.stats();
+    assert_eq!(ast2.disk_reads, 1, "warm hydrated-first hit must perform ZERO disk reads");
+    assert_eq!(ast2.stat_path_hits, 1);
+    assert_eq!(ast2.digest_hits, 0, "hydrated-first must check GPU cache BEFORE digest cache");
+    assert_eq!(mst2.gpu_cache_hits, 1);
+    assert_eq!(snapshot_attn_kv_bytes(&context, &s2, 0, 4), kv_a_l0);
+    assert_eq!(snapshot_attn_kv_bytes(&context, &s2, 1, 4), kv_a_l1);
+
+    // 3. Evict digest_cache completely -> hydrated-first path STILL hits GPU cache with ZERO disk read!
+    admission_cache.invalidate_digest_cache();
+    assert_eq!(admission_cache.stats().digest_entries, 0);
+    assert_eq!(admission_cache.stats().path_meta_entries, 1);
+    let mut s3 = transformer.create_empty_state(Some(128), &context).unwrap();
+    let rep3 = block_on(super::hydrate_mongrelkv_from_path_with_caches(
+        &transformer,
+        &mut s3,
+        &context,
+        false,
+        Some(128),
+        &req_a,
+        &cfg,
+        &admission_cache,
+        &model_caches,
+    ))
+    .unwrap();
+    assert_eq!(rep3.page_sha256, rep1.page_sha256);
+    assert_eq!(
+        admission_cache.stats().disk_reads,
+        1,
+        "GPU hydrated-first hit must succeed with ZERO disk reads even after digest_cache eviction"
+    );
+    assert_eq!(admission_cache.stats().stat_path_hits, 2);
+    assert_eq!(model_caches.stats().gpu_cache_hits, 2);
+    assert_eq!(snapshot_attn_kv_bytes(&context, &s3, 0, 4), kv_a_l0);
+    assert_eq!(snapshot_attn_kv_bytes(&context, &s3, 1, 4), kv_a_l1);
+
+    // 4. Fail-closed per-request security enforcement on warm hits (CRC32, SHA-256, expiry, HMAC).
+    let mut bad_crc_req = req_a.clone();
+    bad_crc_req.expected_crc32 = Some(crc32_ieee(&blob_a) ^ 0xFFFF_FFFF);
+    let mut s_err = transformer.create_empty_state(Some(128), &context).unwrap();
+    assert!(matches!(
+        block_on(super::hydrate_mongrelkv_from_path_with_caches(
+            &transformer,
+            &mut s_err,
+            &context,
+            false,
+            Some(128),
+            &bad_crc_req,
+            &cfg,
+            &admission_cache,
+            &model_caches,
+        )),
+        Err(MongrelKVError::Security(_))
+    ));
+    assert_eq!(s_err.context_length(), 0);
+    assert_eq!(admission_cache.stats().disk_reads, 1);
+
+    let mut bad_sha_req = req_a.clone();
+    bad_sha_req.expected_sha256 = Some("0".repeat(64));
+    assert!(matches!(
+        block_on(super::hydrate_mongrelkv_from_path_with_caches(
+            &transformer,
+            &mut s_err,
+            &context,
+            false,
+            Some(128),
+            &bad_sha_req,
+            &cfg,
+            &admission_cache,
+            &model_caches,
+        )),
+        Err(MongrelKVError::Security(_))
+    ));
+    assert_eq!(admission_cache.stats().disk_reads, 1);
+
+    let mut expired_cfg = cfg.clone();
+    expired_cfg.security_policy.current_unix_ts = Some(9_999);
+    assert!(matches!(
+        block_on(super::hydrate_mongrelkv_from_path_with_caches(
+            &transformer,
+            &mut s_err,
+            &context,
+            false,
+            Some(128),
+            &req_a,
+            &expired_cfg,
+            &admission_cache,
+            &model_caches,
+        )),
+        Err(MongrelKVError::Security(_))
+    ));
+    assert_eq!(admission_cache.stats().disk_reads, 1);
+
+    let mut wrong_hmac_cfg = cfg.clone();
+    wrong_hmac_cfg.security_policy.manifest_hmac_key = Some(vec![0xAAu8; 32]);
+    assert!(matches!(
+        block_on(super::hydrate_mongrelkv_from_path_with_caches(
+            &transformer,
+            &mut s_err,
+            &context,
+            false,
+            Some(128),
+            &req_a,
+            &wrong_hmac_cfg,
+            &admission_cache,
+            &model_caches,
+        )),
+        Err(MongrelKVError::Security(_))
+    ));
+
+    // 5. Invalidation on size/mtime modification.
+    let reads_before_mod = admission_cache.stats().disk_reads;
+    let evicts_before_mod = admission_cache.stats().stat_path_stale_evictions;
+    write_signed_bundle(&blob_b, &raw_b, 5_000);
+    let req_b = MongrelKVRequest {
+        page_path: page_path.clone(),
+        expected_crc32: Some(crc32_ieee(&blob_b)),
+        system_prompt_sha256: Some(sys_sha.clone()),
+        ..MongrelKVRequest::default()
+    };
+    let mut s_b = transformer.create_empty_state(Some(128), &context).unwrap();
+    let rep_b = block_on(super::hydrate_mongrelkv_from_path_with_caches(
+        &transformer,
+        &mut s_b,
+        &context,
+        false,
+        Some(128),
+        &req_b,
+        &cfg,
+        &admission_cache,
+        &model_caches,
+    ))
+    .unwrap();
+    assert_eq!(rep_b.n_tokens, 6);
+    assert_eq!(rep_b.page_sha256, sha256_hex(&blob_b));
+    assert_eq!(admission_cache.stats().disk_reads, reads_before_mod + 1);
+    assert_eq!(admission_cache.stats().stat_path_stale_evictions, evicts_before_mod + 1);
+
+    // 6. Invalidation on atomic rename replacement (new inode, same size!).
+    write_signed_bundle(&blob_a, &raw_a, 5_000);
+    let req_a_plain = MongrelKVRequest {
+        page_path: page_path.clone(),
+        system_prompt_sha256: Some(sys_sha.clone()),
+        ..MongrelKVRequest::default()
+    };
+    let mut s_r1 = transformer.create_empty_state(Some(128), &context).unwrap();
+    let rep_r1 = block_on(super::hydrate_mongrelkv_from_path_with_caches(
+        &transformer,
+        &mut s_r1,
+        &context,
+        false,
+        Some(128),
+        &req_a_plain,
+        &cfg,
+        &admission_cache,
+        &model_caches,
+    ))
+    .unwrap();
+    assert_eq!(rep_r1.page_sha256, sha256_hex(&blob_a));
+    let reads_before_rename = admission_cache.stats().disk_reads;
+    let evicts_before_rename = admission_cache.stats().stat_path_stale_evictions;
+
+    // Atomically swap page + sidecars to same-sized blob_a2 via temp files + rename (new inodes).
+    let tmp_page = dir.path().join("tmp_swap.mkkv");
+    let tmp_raw = dir.path().join("tmp_swap.raw");
+    let tmp_man = dir.path().join("tmp_swap.manifest.json");
+    let mut m_a2 = MemoryPageManifest {
+        content_hash: sha256_hex(&raw_a2),
+        checksum: compute_combined_page_checksum(&raw_a2, Some(&blob_a2)),
+        system_prompt_sha256: Some(sys_sha.clone()),
+        valid_from_ts: 1_000,
+        valid_to_ts: 5_000,
+        ..MemoryPageManifest::default()
+    };
+    m_a2.sign_hmac(&hmac_key).unwrap();
+    fs::write(&tmp_page, &blob_a2).unwrap();
+    fs::write(&tmp_raw, &raw_a2).unwrap();
+    fs::write(&tmp_man, serde_json::to_vec(&m_a2).unwrap()).unwrap();
+    fs::rename(&tmp_page, &page_path).unwrap();
+    fs::rename(&tmp_raw, &raw_path).unwrap();
+    fs::rename(&tmp_man, &manifest_path).unwrap();
+
+    let mut s_r2 = transformer.create_empty_state(Some(128), &context).unwrap();
+    let rep_r2 = block_on(super::hydrate_mongrelkv_from_path_with_caches(
+        &transformer,
+        &mut s_r2,
+        &context,
+        false,
+        Some(128),
+        &req_a_plain,
+        &cfg,
+        &admission_cache,
+        &model_caches,
+    ))
+    .unwrap();
+    assert_eq!(rep_r2.page_sha256, sha256_hex(&blob_a2));
+    assert_ne!(snapshot_attn_kv_bytes(&context, &s_r2, 0, 4), kv_a_l0);
+    assert_eq!(admission_cache.stats().disk_reads, reads_before_rename + 1);
+    assert_eq!(admission_cache.stats().stat_path_stale_evictions, evicts_before_rename + 1);
+
+    // 7. Same-size in-place overwrite with RESTORED mtime (ctime advances -> invalidates!).
+    let orig_mtime = fs::metadata(&page_path).unwrap().modified().unwrap();
+    let reads_before_ctime = admission_cache.stats().disk_reads;
+    let evicts_before_ctime = admission_cache.stats().stat_path_stale_evictions;
+    // Write blob_a back in-place (preserving inode!) and restore exact original mtime.
+    {
+        use std::io::Write;
+        let mut f = fs::OpenOptions::new().write(true).open(&page_path).unwrap();
+        f.write_all(&blob_a).unwrap();
+        f.flush().unwrap();
+        f.set_times(fs::FileTimes::new().set_modified(orig_mtime)).unwrap();
+    }
+    // Sidecar still matches blob_a2, so tampered page MUST fail closed (NOT serve cached blob_a2!).
+    let mut s_tamper = transformer.create_empty_state(Some(128), &context).unwrap();
+    assert!(matches!(
+        block_on(super::hydrate_mongrelkv_from_path_with_caches(
+            &transformer,
+            &mut s_tamper,
+            &context,
+            false,
+            Some(128),
+            &req_a_plain,
+            &cfg,
+            &admission_cache,
+            &model_caches,
+        )),
+        Err(MongrelKVError::Security(_))
+    ));
+    assert_eq!(admission_cache.stats().disk_reads, reads_before_ctime + 1);
+    assert_eq!(admission_cache.stats().stat_path_stale_evictions, evicts_before_ctime + 1);
+
+    // 8. Sidecar-only modification invalidates cached bundle and fails closed.
+    write_signed_bundle(&blob_a, &raw_a, 5_000);
+    let mut s_sc1 = transformer.create_empty_state(Some(128), &context).unwrap();
+    let _ = block_on(super::hydrate_mongrelkv_from_path_with_caches(
+        &transformer,
+        &mut s_sc1,
+        &context,
+        false,
+        Some(128),
+        &req_a_plain,
+        &cfg,
+        &admission_cache,
+        &model_caches,
+    ))
+    .unwrap();
+    let reads_before_sidecar = admission_cache.stats().disk_reads;
+    fs::write(&raw_path, b"corrupted-sidecar-bytes").unwrap();
+    let mut s_sc2 = transformer.create_empty_state(Some(128), &context).unwrap();
+    assert!(matches!(
+        block_on(super::hydrate_mongrelkv_from_path_with_caches(
+            &transformer,
+            &mut s_sc2,
+            &context,
+            false,
+            Some(128),
+            &req_a_plain,
+            &cfg,
+            &admission_cache,
+            &model_caches,
+        )),
+        Err(MongrelKVError::Security(_))
+    ));
+    assert_eq!(admission_cache.stats().disk_reads, reads_before_sidecar + 1);
+
+    // 9. strict_disk_reverify=true forces a full disk read on every call.
+    write_signed_bundle(&blob_a, &raw_a, 5_000);
+    let mut strict_cfg = cfg.clone();
+    strict_cfg.strict_disk_reverify = true;
+    let reads_before_strict = admission_cache.stats().disk_reads;
+    for _ in 0..2 {
+        let mut s_st = transformer.create_empty_state(Some(128), &context).unwrap();
+        let _ = block_on(super::hydrate_mongrelkv_from_path_with_caches(
+            &transformer,
+            &mut s_st,
+            &context,
+            false,
+            Some(128),
+            &req_a_plain,
+            &strict_cfg,
+            &admission_cache,
+            &model_caches,
+        ))
+        .unwrap();
+    }
+    assert_eq!(
+        admission_cache.stats().disk_reads,
+        reads_before_strict + 2,
+        "strict_disk_reverify=true must read disk on every request"
+    );
+
+    // 10. Per-tenant & bidirectional relative/absolute per-path invalidation.
+    admission_cache.invalidate_all_caches();
+    let req_t1 = MongrelKVRequest {
+        page_path: page_path.clone(),
+        tenant_id: Some("tenant-alpha".to_string()),
+        system_prompt_sha256: Some(sys_sha.clone()),
+        ..MongrelKVRequest::default()
+    };
+    let req_t2 = MongrelKVRequest {
+        page_path: PathBuf::from("doc_fast.mkkv"),
+        tenant_id: Some("tenant-beta".to_string()),
+        system_prompt_sha256: Some(sys_sha.clone()),
+        ..MongrelKVRequest::default()
+    };
+    for r in [&req_t1, &req_t2] {
+        let mut s = transformer.create_empty_state(Some(128), &context).unwrap();
+        let _ = block_on(super::hydrate_mongrelkv_from_path_with_caches(
+            &transformer,
+            &mut s,
+            &context,
+            false,
+            Some(128),
+            r,
+            &cfg,
+            &admission_cache,
+            &model_caches,
+        ))
+        .unwrap();
+    }
+    assert_eq!(admission_cache.stats().path_meta_entries, 2);
+    admission_cache.invalidate_path_meta_for_tenant("tenant-alpha");
+    assert_eq!(admission_cache.stats().path_meta_entries, 1);
+
+    // tenant-beta (loaded via relative path) stays warm on hit, then evicted by absolute path alias!
+    let reads_before_t2 = admission_cache.stats().disk_reads;
+    let mut s_t2 = transformer.create_empty_state(Some(128), &context).unwrap();
+    let _ = block_on(super::hydrate_mongrelkv_from_path_with_caches(
+        &transformer,
+        &mut s_t2,
+        &context,
+        false,
+        Some(128),
+        &req_t2,
+        &cfg,
+        &admission_cache,
+        &model_caches,
+    ))
+    .unwrap();
+    assert_eq!(admission_cache.stats().disk_reads, reads_before_t2);
+    admission_cache.invalidate_path_meta_for_path(&page_path);
+    assert_eq!(admission_cache.stats().path_meta_entries, 0);
+
+    // Re-populate via absolute path, then evict via relative path alias!
+    let mut s_t1 = transformer.create_empty_state(Some(128), &context).unwrap();
+    let _ = block_on(super::hydrate_mongrelkv_from_path_with_caches(
+        &transformer,
+        &mut s_t1,
+        &context,
+        false,
+        Some(128),
+        &req_t1,
+        &cfg,
+        &admission_cache,
+        &model_caches,
+    ))
+    .unwrap();
+    assert_eq!(admission_cache.stats().path_meta_entries, 1);
+    admission_cache.invalidate_path_meta_for_path(Path::new("doc_fast.mkkv"));
+    assert_eq!(admission_cache.stats().path_meta_entries, 0);
+
+    // 11. Direct cold-read swap-and-restore TOCTOU immunity + NUL-bearing policy digest separation.
+    {
+        let mut cfg_nul_a = MongrelKVConfig::default();
+        cfg_nul_a.security_policy.expected_tokenizer_fingerprint = Some(String::new());
+        cfg_nul_a.security_policy.expected_adapter_fingerprint = Some("\0".to_string());
+        let mut cfg_nul_b = MongrelKVConfig::default();
+        cfg_nul_b.security_policy.expected_tokenizer_fingerprint = Some("\0\x01".to_string());
+        cfg_nul_b.security_policy.expected_adapter_fingerprint = None;
+        assert_ne!(
+            super::compute_policy_static_digest(&cfg_nul_a).unwrap(),
+            super::compute_policy_static_digest(&cfg_nul_b).unwrap(),
+            "length-prefixed policy static digest must never collide on NUL-bearing strings"
+        );
+
+        let swap_dir = tempfile::tempdir().unwrap();
+        let pa = swap_dir.path().join("swap.mkkv");
+        let backup = swap_dir.path().join("backup.mkkv");
+        let pb = swap_dir.path().join("swap_b.mkkv");
+        fs::write(&pa, &blob_a).unwrap();
+        fs::hard_link(&pa, &backup).unwrap();
+        fs::write(&pb, &blob_a2).unwrap();
+        let allowed = vec![swap_dir.path().to_path_buf()];
+
+        // Swap -> B -> restore A between open_and_stat and read_open_confined_bundle_verified:
+        // must NEVER return blob_a2 (either fails closed on ctime change or returns blob_a).
+        let mut open = super::open_and_stat_confined_bundle(&pa, &allowed, 64 * 1024 * 1024).unwrap();
+        fs::rename(&pb, &pa).unwrap();
+        fs::rename(&backup, &pa).unwrap();
+        match super::read_open_confined_bundle_verified(&mut open, 64 * 1024 * 1024, 64 * 1024 * 1024) {
+            Ok((bundle, _)) => assert_eq!(bundle.page_bytes, blob_a, "must read held fd A, never swapped B"),
+            Err(MongrelKVError::Security(_)) => {},
+            Err(other) => panic!("unexpected error on swap-and-restore: {other:?}"),
+        }
+
+        // Unrestored swap -> closing verify MUST fail closed!
+        let pc = swap_dir.path().join("swap_c.mkkv");
+        fs::write(&pc, &blob_a2).unwrap();
+        let mut open2 = super::open_and_stat_confined_bundle(&pa, &allowed, 64 * 1024 * 1024).unwrap();
+        fs::rename(&pc, &pa).unwrap();
+        assert!(matches!(
+            super::read_open_confined_bundle_verified(&mut open2, 64 * 1024 * 1024, 64 * 1024 * 1024),
+            Err(MongrelKVError::Security(_))
+        ));
+    }
+
+    // 12. MHSP hybrid (DeltaNet + QSA) hydrated-first fast path: zero re-read even after digest eviction!
+    {
+        let mhsp_dir = tempfile::tempdir().unwrap();
+        let mhsp_transformer = build_two_layer_hybrid_gdn_qsa_transformer(mhsp_dir.path(), &context);
+        let nk = 1u32;
+        let nv = 4u32;
+        let dk = 128u32;
+        let dv = 128u32;
+        let dconv = 4u32;
+        let conv_dim = 2 * nk * dk + nv * dv;
+        let n_pos = 4u32;
+        let conv_taps = det_vec(((dconv - 1) * conv_dim) as usize, 9301, 0.5);
+        let gdn_state = det_vec((nv * dv * dk) as usize, 9302, 0.25);
+        let k_qsa = det_vec((n_pos * 2 * 64) as usize, 9303, 1.0);
+        let v_qsa = det_vec((n_pos * 2 * 64) as usize, 9304, 1.0);
+        let tok_hist: Vec<i32> = (0..n_pos as i32).collect();
+        let mut tok_bytes = Vec::with_capacity(tok_hist.len() * 4);
+        for &t in &tok_hist {
+            tok_bytes.extend_from_slice(&t.to_le_bytes());
+        }
+        let page = Qwen4StatePage {
+            envelope: HybridEnvelope::new_with_quant(
+                HybridFamily::Qwen4,
+                n_pos,
+                64,
+                [0x11; 32],
+                [0x22; 32],
+                [0x33; 32],
+                mongrelkv::sha256_bytes(&tok_bytes),
+                HybridRecurrentQuant::Int8Group32,
+            ),
+            header: Qwen4Header {
+                hidden: 64,
+                n_layers: 2,
+                n_qsa: 1,
+                n_gdn: 1,
+                n_kv_heads: 2,
+                head_dim: 64,
+                idx_hd: 0,
+                idx_kpool: 0,
+                ple_index: 0,
+                hc: 0,
+                gdn_nk: nk,
+                gdn_nv: nv,
+                gdn_dk: dk,
+                gdn_dv: dv,
+                gdn_dconv: dconv,
+                ple_conv_k: 1,
+                ple_ngram: 1,
+                vocab: 256,
+                kv_type: Qwen4KvType::F16,
+                has_mtp: 0,
+                enable_thinking: 0,
+                reserved: 0,
+            },
+            layers: vec![
+                Qwen4LayerState {
+                    row: Qwen4LayerRow {
+                        layer_id: 0,
+                        layer_type: MHSP_LAYER_TYPE_GDN,
+                        presence: MHSP_PRESENCE_GDN | MHSP_PRESENCE_CONV,
+                        pool_stride: 1,
+                        n_pool: n_pos,
+                        reserved: 0,
+                    },
+                    k_bytes: None,
+                    v_bytes: None,
+                    indexer: None,
+                    gdn: Some(Qwen4GdnState {
+                        conv_state: Some(conv_taps),
+                        state: Some(gdn_state),
+                    }),
+                },
+                Qwen4LayerState {
+                    row: Qwen4LayerRow {
+                        layer_id: 1,
+                        layer_type: MHSP_LAYER_TYPE_QSA,
+                        presence: MHSP_PRESENCE_KV,
+                        pool_stride: 1,
+                        n_pool: n_pos,
+                        reserved: 0,
+                    },
+                    k_bytes: Some(quantize_f32_to_f16_bytes(&k_qsa, "test mhsp K").unwrap()),
+                    v_bytes: Some(quantize_f32_to_f16_bytes(&v_qsa, "test mhsp V").unwrap()),
+                    indexer: None,
+                    gdn: None,
+                },
+            ],
+            ple_conv: Vec::new(),
+            last_h_nextn: Vec::new(),
+            tok_hist,
+        };
+        let mhsp_blob = page.encode().unwrap();
+        let mhsp_path = mhsp_dir.path().join("qwen4_fast.mhsp");
+        fs::write(&mhsp_path, &mhsp_blob).unwrap();
+
+        let mhsp_cfg = MongrelKVConfig {
+            allowed_page_dirs: vec![mhsp_dir.path().to_path_buf()],
+            ..MongrelKVConfig::default()
+        };
+        let mhsp_req = MongrelKVRequest {
+            page_path: mhsp_path,
+            ..MongrelKVRequest::default()
+        };
+        let mhsp_admission = super::MongrelKVAdmissionCache::new();
+        let mhsp_model_caches = super::MongrelKVModelCaches::<Cpu>::new();
+
+        let mut ms1 = mhsp_transformer.create_empty_state(Some(64), &context).unwrap();
+        let mrep1 = block_on(super::hydrate_mongrelkv_from_path_with_caches(
+            &mhsp_transformer,
+            &mut ms1,
+            &context,
+            false,
+            Some(64),
+            &mhsp_req,
+            &mhsp_cfg,
+            &mhsp_admission,
+            &mhsp_model_caches,
+        ))
+        .unwrap();
+        assert_eq!(mrep1.populated_deltanet_layers, vec![0]);
+        assert_eq!(mrep1.populated_attention_layers, vec![1]);
+        assert_eq!(mhsp_admission.stats().disk_reads, 1);
+
+        mhsp_admission.invalidate_digest_cache();
+        let mut ms2 = mhsp_transformer.create_empty_state(Some(64), &context).unwrap();
+        let mrep2 = block_on(super::hydrate_mongrelkv_from_path_with_caches(
+            &mhsp_transformer,
+            &mut ms2,
+            &context,
+            false,
+            Some(64),
+            &mhsp_req,
+            &mhsp_cfg,
+            &mhsp_admission,
+            &mhsp_model_caches,
+        ))
+        .unwrap();
+        assert_eq!(mrep2.page_sha256, mrep1.page_sha256);
+        assert_eq!(mhsp_admission.stats().disk_reads, 1, "MHSP GPU hydrated-first hit must not re-read disk");
+        assert_eq!(mhsp_model_caches.stats().gpu_cache_hits, 1);
+        assert_eq!(snapshot_attn_kv_bytes(&context, &ms2, 1, 4), snapshot_attn_kv_bytes(&context, &ms1, 1, 4));
+    }
+}
+
+#[cfg(unix)]
+#[uzu_test]
+fn test_stat_verified_fast_path_rejects_unsafe_files_fail_closed() {
+    use std::os::unix::fs::symlink;
+
+    let allowed = tempfile::tempdir().unwrap();
+    let outside = tempfile::tempdir().unwrap();
+    let context = block_on(<Cpu as Backend>::Context::new()).unwrap();
+    let transformer = build_pure_gqa_transformer(allowed.path(), &context, 2, 2, 2, 64, 128);
+
+    let blob = build_scope8_mkkv_v2_page(4, 2, 64, &[0, 1], &[KvQuantKind::Bf16; 2], 9500);
+    let real_page = allowed.path().join("real.mkkv");
+    let outside_page = outside.path().join("outside.mkkv");
+    fs::write(&real_page, &blob).unwrap();
+    fs::write(&outside_page, &blob).unwrap();
+
+    let cfg = MongrelKVConfig {
+        allowed_page_dirs: vec![allowed.path().to_path_buf()],
+        ..MongrelKVConfig::default()
+    };
+    let admission_cache = super::MongrelKVAdmissionCache::new();
+    let model_caches = super::MongrelKVModelCaches::<Cpu>::new();
+
+    let call_path = |p: PathBuf| {
+        let req = MongrelKVRequest {
+            page_path: p,
+            ..MongrelKVRequest::default()
+        };
+        let mut s = transformer.create_empty_state(Some(128), &context).unwrap();
+        block_on(super::hydrate_mongrelkv_from_path_with_caches(
+            &transformer,
+            &mut s,
+            &context,
+            false,
+            Some(128),
+            &req,
+            &cfg,
+            &admission_cache,
+            &model_caches,
+        ))
+    };
+
+    // 1. Escaping paths (relative traversal + outside absolute path).
+    assert!(matches!(call_path(PathBuf::from("../outside.mkkv")), Err(MongrelKVError::Security(_))));
+    assert!(matches!(call_path(outside_page.clone()), Err(MongrelKVError::Security(_))));
+
+    // 2. Directory at leaf fails closed (not S_ISREG).
+    let dir_leaf = allowed.path().join("a_dir.mkkv");
+    fs::create_dir(&dir_leaf).unwrap();
+    assert!(matches!(call_path(dir_leaf), Err(MongrelKVError::Security(_))));
+
+    // 3. Leaf symlink (pointing inside, pointing outside, or broken) fails closed under O_NOFOLLOW.
+    let sym_in = allowed.path().join("sym_in.mkkv");
+    let sym_out = allowed.path().join("sym_out.mkkv");
+    let sym_broken = allowed.path().join("sym_broken.mkkv");
+    symlink(&real_page, &sym_in).unwrap();
+    symlink(&outside_page, &sym_out).unwrap();
+    symlink(allowed.path().join("nonexistent.mkkv"), &sym_broken).unwrap();
+    for p in [sym_in, sym_out, sym_broken] {
+        assert!(matches!(call_path(p), Err(MongrelKVError::Security(_))));
+    }
+
+    // 4. Intermediate directory symlink fails closed.
+    let real_sub = allowed.path().join("real_sub");
+    fs::create_dir(&real_sub).unwrap();
+    fs::write(real_sub.join("nested.mkkv"), &blob).unwrap();
+    let sym_sub = allowed.path().join("sym_sub");
+    symlink(&real_sub, &sym_sub).unwrap();
+    assert!(matches!(call_path(sym_sub.join("nested.mkkv")), Err(MongrelKVError::Security(_))));
+
+    // 5. Symlinked sidecars (.raw and .manifest.json) fail closed even when page is regular.
+    let page_sym_raw = allowed.path().join("sym_raw_page.mkkv");
+    fs::write(&page_sym_raw, &blob).unwrap();
+    symlink(&outside_page, allowed.path().join("sym_raw_page.mkkv.raw")).unwrap();
+    assert!(matches!(call_path(page_sym_raw), Err(MongrelKVError::Security(_))));
+
+    let page_sym_man = allowed.path().join("sym_man_page.mkkv");
+    fs::write(&page_sym_man, &blob).unwrap();
+    symlink(&outside_page, allowed.path().join("sym_man_page.mkkv.manifest.json")).unwrap();
+    assert!(matches!(call_path(page_sym_man), Err(MongrelKVError::Security(_))));
+
+    // 6. Replacing a previously warm cached regular file with a symlink MUST fail closed
+    //    (never serve cached GPU hydrated state!).
+    let warm_target = allowed.path().join("warm_then_symlink.mkkv");
+    fs::write(&warm_target, &blob).unwrap();
+    let _ = call_path(warm_target.clone()).unwrap();
+    fs::remove_file(&warm_target).unwrap();
+    symlink(&real_page, &warm_target).unwrap();
+    assert!(matches!(call_path(warm_target), Err(MongrelKVError::Security(_))));
+
+    // 7. FIFO (named pipe) fails closed immediately without blocking (O_NONBLOCK + S_ISREG).
+    let fifo_path = allowed.path().join("named_pipe.mkkv");
+    let status = std::process::Command::new("mkfifo").arg(&fifo_path).status().unwrap();
+    assert!(status.success(), "mkfifo failed");
+    assert!(matches!(call_path(fifo_path), Err(MongrelKVError::Security(_))));
+
+    // 8. Unix domain socket fails closed (not S_ISREG).
+    let sock_path = allowed.path().join("sock_leaf.mkkv");
+    let _listener = std::os::unix::net::UnixListener::bind(&sock_path).unwrap();
+    assert!(matches!(call_path(sock_path), Err(MongrelKVError::Security(_))));
+}
+
+#[cfg(unix)]
+#[uzu_test]
+fn test_stat_verified_rope_digest_separation_key_accounting_and_strict_precedence() {
+    let dir = tempfile::tempdir().unwrap();
+    let context = block_on(<Cpu as Backend>::Context::new()).unwrap();
+    let transformer = build_pure_gqa_transformer(dir.path(), &context, 2, 2, 2, 64, 128);
+
+    let blob = build_scope8_mkkv_v2_page(4, 2, 64, &[0, 1], &[KvQuantKind::Bf16; 2], 9800);
+    let page_path = dir.path().join("rope_and_bounds.mkkv");
+    fs::write(&page_path, &blob).unwrap();
+
+    // 1. Live RoPE digest prevents cross-model rotated-key aliasing when sharing MongrelKVModelCaches
+    //    across two transformers with identical KV geometry but different RoPE frequencies under delta_pos != 0.
+    let transformer_b = build_pure_gqa_transformer_with_rope_theta(dir.path(), &context, 2, 2, 2, 64, 128, 10_000.0);
+    assert!(super::compute_transformer_rope_digest(&transformer, 0).is_none());
+    let rope_dig_a = super::compute_transformer_rope_digest(&transformer, -8).unwrap();
+    let rope_dig_b = super::compute_transformer_rope_digest(&transformer_b, -8).unwrap();
+    assert_ne!(rope_dig_a, rope_dig_b, "distinct RoPE inverse frequencies must produce distinct cache digests");
+
+    let shared_admission = super::MongrelKVAdmissionCache::new();
+    let shared_model_caches = super::MongrelKVModelCaches::<Cpu>::new();
+    let base_cfg = MongrelKVConfig {
+        allowed_page_dirs: vec![dir.path().to_path_buf()],
+        ..MongrelKVConfig::default()
+    };
+    let rebase_req = MongrelKVRequest {
+        page_path: page_path.clone(),
+        pos_offset: 0,
+        captured_token_origin: Some(8),
+        ..MongrelKVRequest::default()
+    };
+    let mut sa = transformer.create_empty_state(Some(128), &context).unwrap();
+    block_on(super::hydrate_mongrelkv_from_path_with_caches(
+        &transformer,
+        &mut sa,
+        &context,
+        false,
+        Some(128),
+        &rebase_req,
+        &base_cfg,
+        &shared_admission,
+        &shared_model_caches,
+    ))
+    .unwrap();
+    assert_eq!(shared_model_caches.stats().gpu_cache_entries, 1);
+
+    let mut sb = transformer_b.create_empty_state(Some(128), &context).unwrap();
+    block_on(super::hydrate_mongrelkv_from_path_with_caches(
+        &transformer_b,
+        &mut sb,
+        &context,
+        false,
+        Some(128),
+        &rebase_req,
+        &base_cfg,
+        &shared_admission,
+        &shared_model_caches,
+    ))
+    .unwrap();
+    assert_eq!(
+        shared_model_caches.stats().gpu_cache_entries,
+        2,
+        "transformer_b must NOT reuse transformer_a's rotated GPU cache entry"
+    );
+    assert_eq!(shared_model_caches.stats().gpu_cache_hits, 0);
+    assert_ne!(
+        snapshot_attn_kv_bytes(&context, &sa, 0, 4),
+        snapshot_attn_kv_bytes(&context, &sb, 0, 4),
+        "different RoPE frequencies must produce distinct rebased K tensors"
+    );
+
+    // Verify transformer_b matches an uncached cold hydration bit-identically.
+    let mut sb_cold = transformer_b.create_empty_state(Some(128), &context).unwrap();
+    let v_cold = super::verify_page_bytes(&blob, None, None, &rebase_req, &base_cfg).unwrap();
+    block_on(hydrate_verified_into_transformer(&transformer_b, &mut sb_cold, &context, false, Some(128), &v_cold))
+        .unwrap();
+    assert_eq!(snapshot_attn_kv_bytes(&context, &sb, 0, 4), snapshot_attn_kv_bytes(&context, &sb_cold, 0, 4));
+    assert_eq!(snapshot_attn_kv_bytes(&context, &sb, 1, 4), snapshot_attn_kv_bytes(&context, &sb_cold, 1, 4));
+
+    // 2. Path-metadata byte cap accounts for BOTH copies of PathMetaCacheKey (HashMap + VecDeque),
+    //    so a caller-supplied oversized tenant_id cannot bypass `path_meta_max_bytes`.
+    let tiny_admission = super::MongrelKVAdmissionCache::with_all_limits(16, 16 * 1024 * 1024, 16, 4096);
+    let model_caches = super::MongrelKVModelCaches::<Cpu>::new();
+    let cfg = MongrelKVConfig {
+        allowed_page_dirs: vec![dir.path().to_path_buf()],
+        ..MongrelKVConfig::default()
+    };
+    let huge_tenant_req = MongrelKVRequest {
+        page_path: page_path.clone(),
+        tenant_id: Some("x".repeat(3000)),
+        ..MongrelKVRequest::default()
+    };
+    let mut s_big = transformer.create_empty_state(Some(128), &context).unwrap();
+    block_on(super::hydrate_mongrelkv_from_path_with_caches(
+        &transformer,
+        &mut s_big,
+        &context,
+        false,
+        Some(128),
+        &huge_tenant_req,
+        &cfg,
+        &tiny_admission,
+        &model_caches,
+    ))
+    .unwrap();
+    // 2 * 3000 = 6000 > 4096 -> entry MUST NOT be retained in path_meta_cache!
+    assert_eq!(
+        tiny_admission.stats().path_meta_entries,
+        0,
+        "oversized key copies must be accounted against path_meta_max_bytes"
+    );
+    assert!(tiny_admission.stats().path_meta_bytes <= 4096);
+
+    // 3. `strict_disk_reverify = true` takes fail-closed precedence even when `immutable_page_cache = true`.
+    let strict_over_imm_cfg = MongrelKVConfig {
+        allowed_page_dirs: vec![dir.path().to_path_buf()],
+        immutable_page_cache: true,
+        strict_disk_reverify: true,
+        ..MongrelKVConfig::default()
+    };
+    let req = MongrelKVRequest {
+        page_path,
+        ..MongrelKVRequest::default()
+    };
+    let prec_admission = super::MongrelKVAdmissionCache::new();
+    for _ in 0..2 {
+        let mut s = transformer.create_empty_state(Some(128), &context).unwrap();
+        block_on(super::hydrate_mongrelkv_from_path_with_caches(
+            &transformer,
+            &mut s,
+            &context,
+            false,
+            Some(128),
+            &req,
+            &strict_over_imm_cfg,
+            &prec_admission,
+            &model_caches,
+        ))
+        .unwrap();
+    }
+    let st = prec_admission.stats();
+    assert_eq!(st.disk_reads, 2, "strict_disk_reverify must override immutable_page_cache");
+    assert_eq!(st.immutable_hits, 0);
+    assert_eq!(st.path_meta_entries, 0);
 }

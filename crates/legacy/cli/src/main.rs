@@ -88,6 +88,10 @@ enum Commands {
         /// and temporal bounds are still re-verified on every hit.
         #[arg(long = "mongrel-kv-immutable-cache", default_value_t = false)]
         mongrel_kv_immutable_cache: bool,
+        /// Force full disk read and cryptographic re-hashing on every MongrelKV request,
+        /// disabling both stat-verified path metadata caching and immutable path caching.
+        #[arg(long = "mongrel-kv-strict-disk-reverify", default_value_t = false)]
+        mongrel_kv_strict_disk_reverify: bool,
     },
     Storage {
         #[arg(long, value_enum, default_value_t = storage::DownloadManagerCliType::default())]
@@ -134,6 +138,7 @@ async fn run(cli: Cli) -> Result<()> {
             mongrel_kv_hmac_key_file,
             mongrel_kv_oscar_rv_folded,
             mongrel_kv_immutable_cache,
+            mongrel_kv_strict_disk_reverify,
         }) => {
             let env_hmac_hex = std::env::var("MONGREL_KV_HMAC_KEY_HEX").ok().filter(|v| !v.trim().is_empty());
             let mongrel_kv_config = build_mongrel_kv_config(
@@ -147,6 +152,7 @@ async fn run(cli: Cli) -> Result<()> {
                 env_hmac_hex,
                 mongrel_kv_oscar_rv_folded,
                 mongrel_kv_immutable_cache,
+                mongrel_kv_strict_disk_reverify,
             )?;
             server::run_server(
                 model,
@@ -197,6 +203,7 @@ fn build_mongrel_kv_config(
     env_hmac_key_hex: Option<String>,
     mongrel_kv_oscar_rv_folded: Option<bool>,
     mongrel_kv_immutable_cache: bool,
+    mongrel_kv_strict_disk_reverify: bool,
 ) -> Result<MongrelKVConfig> {
     let any_policy_flag = mongrel_kv_require_manifest
         || mongrel_kv_require_checksum
@@ -205,7 +212,8 @@ fn build_mongrel_kv_config(
         || mongrel_kv_hmac_key_hex.is_some()
         || mongrel_kv_hmac_key_file.is_some()
         || mongrel_kv_oscar_rv_folded.is_some()
-        || mongrel_kv_immutable_cache;
+        || mongrel_kv_immutable_cache
+        || mongrel_kv_strict_disk_reverify;
 
     if enable_mongrel_kv_dir.is_empty() {
         if any_policy_flag {
@@ -223,6 +231,7 @@ fn build_mongrel_kv_config(
     let mut mongrel_kv_config = MongrelKVConfig {
         allowed_page_dirs: enable_mongrel_kv_dir,
         immutable_page_cache: mongrel_kv_immutable_cache,
+        strict_disk_reverify: mongrel_kv_strict_disk_reverify,
         ..MongrelKVConfig::default()
     };
     mongrel_kv_config.security_policy.require_manifest = mongrel_kv_require_manifest;
@@ -290,8 +299,12 @@ mod mongrel_kv_cli_tests {
 
     #[test]
     fn policy_flags_without_allowlist_fail_closed() {
-        let err = build_mongrel_kv_config(vec![], true, false, None, None, None, None, None, None, false).unwrap_err();
+        let err =
+            build_mongrel_kv_config(vec![], true, false, None, None, None, None, None, None, false, false).unwrap_err();
         assert!(err.to_string().contains("--enable-mongrel-kv-dir"), "unexpected err: {err}");
+        let err_strict =
+            build_mongrel_kv_config(vec![], false, false, None, None, None, None, None, None, false, true).unwrap_err();
+        assert!(err_strict.to_string().contains("--enable-mongrel-kv-dir"), "unexpected err: {err_strict}");
     }
 
     #[test]
@@ -308,6 +321,7 @@ mod mongrel_kv_cli_tests {
             None,
             None,
             None,
+            false,
             false,
         )
         .unwrap_err();
@@ -330,6 +344,7 @@ mod mongrel_kv_cli_tests {
             None,
             None,
             false,
+            true,
         )
         .unwrap();
         assert_eq!(
@@ -337,6 +352,7 @@ mod mongrel_kv_cli_tests {
             Some(&[0xde, 0xad, 0xbe, 0xef, 0x01, 0x02, 0x03, 0x04][..])
         );
         assert!(!cfg.immutable_page_cache);
+        assert!(cfg.strict_disk_reverify);
     }
 
     #[test]
@@ -363,6 +379,7 @@ mod mongrel_kv_cli_tests {
             None,
             Some(false),
             false,
+            false,
         )
         .unwrap_err();
         assert!(err.to_string().contains("conflicts with"), "unexpected err: {err}");
@@ -378,9 +395,11 @@ mod mongrel_kv_cli_tests {
             None,
             Some(true),
             true,
+            false,
         )
         .unwrap();
         assert_eq!(ok.security_policy.expected_is_oscar_rv_folded, Some(true));
         assert!(ok.immutable_page_cache);
+        assert!(!ok.strict_disk_reverify);
     }
 }

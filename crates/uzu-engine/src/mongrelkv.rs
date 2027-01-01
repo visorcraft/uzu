@@ -111,11 +111,20 @@ pub struct MongrelKVConfig {
     /// Enforce strict Bolt E4B layer/head-dim geometry when decoding `MKKV` pages (default: `false`).
     pub strict_bolt_geometry: bool,
     /// Opt-in immutable path cache for disk-backed pages (default: `false`, TOCTOU-safe).
-    /// When `false`, disk pages are always loaded via a single pinned `dirfd` and hashed
-    /// against the TOCTOU-safe digest cache. When `true`, callers assert pages at a path are
-    /// content-immutable; per-request security, provenance, and temporal bounds are still
-    /// re-verified on every hit.
+    /// When `false` (and `strict_disk_reverify` is `false`), disk pages use a TOCTOU-safe
+    /// stat-verified fast path (`openat(O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)` + `fstat(fd)`
+    /// on parent directory, page, and sibling sidecars) to serve cached hydrated/digest
+    /// state without re-reading, re-hashing, or re-decoding unchanged files, while
+    /// immediately detecting replacement, modification, or `ctime`/`mtime`/size changes.
+    /// When `true` (and `strict_disk_reverify` is `false`), callers assert pages at a path
+    /// are content-immutable; per-request security, provenance, and temporal bounds are
+    /// still re-verified on every hit.
     pub immutable_page_cache: bool,
+    /// Force full disk read and cryptographic re-hashing on every request, bypassing both
+    /// the stat-verified path-metadata cache and `immutable_page_cache` (default: `false`).
+    /// Can also be enabled via `UZU_MONGREL_KV_STRICT_DISK_REVERIFY=1` or
+    /// `MONGRELKV_STRICT_DISK_REVERIFY=1`.
+    pub strict_disk_reverify: bool,
 }
 
 impl Default for MongrelKVConfig {
@@ -129,13 +138,28 @@ impl Default for MongrelKVConfig {
             default_rope_style: RopeStyle::Gemma4Proportional,
             strict_bolt_geometry: false,
             immutable_page_cache: false,
+            strict_disk_reverify: false,
         }
     }
+}
+
+fn env_var_is_truthy(name: &str) -> bool {
+    std::env::var(name)
+        .ok()
+        .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on"))
 }
 
 impl MongrelKVConfig {
     pub fn is_enabled(&self) -> bool {
         !self.allowed_page_dirs.is_empty()
+    }
+
+    /// Returns `true` when strict full-disk re-verification is requested via config or
+    /// `UZU_MONGREL_KV_STRICT_DISK_REVERIFY` / `MONGRELKV_STRICT_DISK_REVERIFY`.
+    pub fn effective_strict_disk_reverify(&self) -> bool {
+        self.strict_disk_reverify
+            || env_var_is_truthy("UZU_MONGREL_KV_STRICT_DISK_REVERIFY")
+            || env_var_is_truthy("MONGRELKV_STRICT_DISK_REVERIFY")
     }
 }
 
@@ -498,6 +522,427 @@ fn read_open_page_file_format_bounded(
         return Err(MongrelKVError::Security(format!("file '{label}' exceeded max_bytes={max_bytes} while reading")));
     }
     Ok((buf, max_bytes))
+}
+
+/// POSIX file identity captured via descriptor-pinned `openat(O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)`
+/// and `fstat(fd)`. Includes `ctime` alongside `mtime` so same-size in-place overwrites with
+/// restored `mtime` invalidate cached metadata on filesystems with sub-second monotonic `ctime`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) struct FileStatIdentity {
+    pub dev: u64,
+    pub ino: u64,
+    pub size: u64,
+    pub mtime_sec: i64,
+    pub mtime_nsec: i64,
+    pub ctime_sec: i64,
+    pub ctime_nsec: i64,
+}
+
+/// Complete descriptor-verified bundle identity across the pinned parent directory,
+/// page file, and optional `.manifest.json` / `.raw` sidecars.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) struct BundleStatIdentity {
+    pub parent_dev: u64,
+    pub parent_ino: u64,
+    pub page: FileStatIdentity,
+    pub manifest: Option<FileStatIdentity>,
+    pub raw: Option<FileStatIdentity>,
+}
+
+#[cfg(unix)]
+pub(crate) struct OpenConfinedBundle {
+    pub allowed_root: PathBuf,
+    pub rel_page_path: PathBuf,
+    pub resolved_path: String,
+    pub canonical_path: Option<String>,
+    pub leaf: String,
+    pub parent_fd: std::os::unix::io::OwnedFd,
+    pub page_file: fs::File,
+    pub manifest_file: Option<fs::File>,
+    pub raw_file: Option<fs::File>,
+    pub stat_identity: BundleStatIdentity,
+}
+
+#[cfg(unix)]
+fn fstat_dirfd(parent_fd: &std::os::unix::io::OwnedFd) -> Result<(u64, u64), MongrelKVError> {
+    use std::os::unix::io::AsRawFd;
+
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    let rc = unsafe { libc::fstat(parent_fd.as_raw_fd(), &mut st) };
+    if rc != 0 {
+        let err = std::io::Error::last_os_error();
+        return Err(MongrelKVError::Security(format!("fstat failed on confined parent dirfd: {err}")));
+    }
+    if (st.st_mode & libc::S_IFMT) != libc::S_IFDIR {
+        return Err(MongrelKVError::Security("confined parent descriptor is not a directory".to_string()));
+    }
+    Ok((st.st_dev as u64, st.st_ino as u64))
+}
+
+#[cfg(unix)]
+fn fstat_regular_file(
+    file: &fs::File,
+    max_bytes: usize,
+    label: &str,
+) -> Result<FileStatIdentity, MongrelKVError> {
+    use std::os::unix::fs::MetadataExt;
+
+    let meta = file.metadata().map_err(|err| MongrelKVError::Security(format!("fstat failed on '{label}': {err}")))?;
+    if !meta.file_type().is_file() {
+        return Err(MongrelKVError::Security(format!("'{label}' is not a regular file")));
+    }
+    let size = meta.size();
+    if size > max_bytes as u64 {
+        return Err(MongrelKVError::Security(format!("file '{label}' size {size} exceeds max_bytes={max_bytes}")));
+    }
+    Ok(FileStatIdentity {
+        dev: meta.dev(),
+        ino: meta.ino(),
+        size,
+        mtime_sec: meta.mtime(),
+        mtime_nsec: meta.mtime_nsec(),
+        ctime_sec: meta.ctime(),
+        ctime_nsec: meta.ctime_nsec(),
+    })
+}
+
+#[cfg(unix)]
+fn is_stat_safe_to_cache(
+    id: &FileStatIdentity,
+    now_sec: i64,
+) -> bool {
+    // Reject caching when timestamps are in the future (clock skew) or when the filesystem
+    // reports zero sub-second resolution and the file was touched within the current/previous
+    // second (racy-stat window on coarse 1-second filesystems).
+    if id.ctime_sec > now_sec.saturating_add(1) || id.mtime_sec > now_sec.saturating_add(1) {
+        return false;
+    }
+    if id.ctime_nsec == 0 && id.mtime_nsec == 0 {
+        let newest = id.ctime_sec.max(id.mtime_sec);
+        if now_sec.saturating_sub(newest) <= 1 {
+            return false;
+        }
+    }
+    true
+}
+
+#[cfg(unix)]
+fn bundle_safe_to_cache(bundle: &BundleStatIdentity) -> bool {
+    let Ok(now_u64) = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()) else {
+        return false;
+    };
+    let Ok(now_sec) = i64::try_from(now_u64) else {
+        return false;
+    };
+    is_stat_safe_to_cache(&bundle.page, now_sec)
+        && bundle.manifest.as_ref().is_none_or(|m| is_stat_safe_to_cache(m, now_sec))
+        && bundle.raw.as_ref().is_none_or(|r| is_stat_safe_to_cache(r, now_sec))
+}
+
+#[cfg(unix)]
+fn open_optional_sidecar_in_dirfd(
+    parent_fd: &std::os::unix::io::OwnedFd,
+    leaf: &str,
+    suffix: &str,
+    max_bytes: usize,
+) -> Result<Option<(fs::File, FileStatIdentity)>, MongrelKVError> {
+    // Preserve exact uzu sidecar priority: `{leaf}{suffix}` first, then `{stem}{suffix}`.
+    let by_leaf = format!("{leaf}{suffix}");
+    if let Some(file) = open_leaf_in_dirfd(parent_fd, &by_leaf)? {
+        let id = fstat_regular_file(&file, max_bytes, &by_leaf)?;
+        return Ok(Some((file, id)));
+    }
+    if let Some(stem) = Path::new(leaf).file_stem().and_then(|s| s.to_str()) {
+        let by_stem = format!("{stem}{suffix}");
+        if by_stem != by_leaf
+            && let Some(file) = open_leaf_in_dirfd(parent_fd, &by_stem)?
+        {
+            let id = fstat_regular_file(&file, max_bytes, &by_stem)?;
+            return Ok(Some((file, id)));
+        }
+    }
+    Ok(None)
+}
+
+#[cfg(unix)]
+fn open_bundle_in_root_pinned(
+    root: &Path,
+    rel_page_str: &str,
+    parts: &[&str],
+    max_page_bytes: usize,
+) -> Result<Option<OpenConfinedBundle>, MongrelKVError> {
+    let Some((parent_fd, leaf)) = open_confined_parent_dirfd(root, parts)? else {
+        return Ok(None);
+    };
+    let (parent_dev, parent_ino) = fstat_dirfd(&parent_fd)?;
+    let Some(page_file) = open_leaf_in_dirfd(&parent_fd, &leaf)? else {
+        return Ok(None);
+    };
+    let page_id = fstat_regular_file(&page_file, max_page_bytes, &leaf)?;
+    let (manifest_file, manifest_id) =
+        match open_optional_sidecar_in_dirfd(&parent_fd, &leaf, ".manifest.json", MAX_MANIFEST_BYTES)? {
+            Some((f, id)) => (Some(f), Some(id)),
+            None => (None, None),
+        };
+    let (raw_file, raw_id) = match open_optional_sidecar_in_dirfd(&parent_fd, &leaf, ".raw", max_page_bytes)? {
+        Some((f, id)) => (Some(f), Some(id)),
+        None => (None, None),
+    };
+    // Confirm the page descriptor did not mutate while sibling sidecars were opened.
+    let recheck_page_id = fstat_regular_file(&page_file, max_page_bytes, &leaf)?;
+    if recheck_page_id != page_id {
+        return Err(MongrelKVError::Security(format!(
+            "confined page '{leaf}' changed while opening sibling sidecars (TOCTOU)"
+        )));
+    }
+    let resolved_pb = root.join(rel_page_str);
+    let resolved_path = resolved_pb.to_string_lossy().into_owned();
+    let canonical_path = fs::canonicalize(&resolved_pb).ok().map(|p| p.to_string_lossy().into_owned());
+    Ok(Some(OpenConfinedBundle {
+        allowed_root: root.to_path_buf(),
+        rel_page_path: PathBuf::from(rel_page_str),
+        resolved_path,
+        canonical_path,
+        leaf,
+        parent_fd,
+        page_file,
+        manifest_file,
+        raw_file,
+        stat_identity: BundleStatIdentity {
+            parent_dev,
+            parent_ino,
+            page: page_id,
+            manifest: manifest_id,
+            raw: raw_id,
+        },
+    }))
+}
+
+#[cfg(unix)]
+pub(crate) fn open_and_stat_confined_bundle(
+    page_path: &Path,
+    allowed_dirs: &[PathBuf],
+    max_page_bytes: usize,
+) -> Result<OpenConfinedBundle, MongrelKVError> {
+    if allowed_dirs.is_empty() {
+        return Err(MongrelKVError::Disabled);
+    }
+    let path_str =
+        page_path.to_str().ok_or_else(|| MongrelKVError::Security("page_path is not valid UTF-8".to_string()))?;
+    if path_str.is_empty() {
+        return Err(MongrelKVError::Validation("page_path must not be empty".to_string()));
+    }
+    if path_str.contains('\0') || path_str.contains('\\') || path_str.starts_with('~') || path_str.ends_with('/') {
+        return Err(MongrelKVError::Security(format!("invalid confined path '{path_str}'")));
+    }
+
+    if page_path.is_absolute() {
+        for allowed in allowed_dirs {
+            let mut candidates = vec![allowed.clone()];
+            if let Ok(canon) = fs::canonicalize(allowed)
+                && canon != *allowed
+            {
+                candidates.push(canon);
+            }
+            for root in &candidates {
+                if let Ok(rel) = page_path.strip_prefix(root) {
+                    let rel_s = rel
+                        .to_str()
+                        .ok_or_else(|| MongrelKVError::Security("relative path is not valid UTF-8".to_string()))?;
+                    let parts = validate_confined_relative_components(rel_s, path_str)?;
+                    if let Some(open) = open_bundle_in_root_pinned(allowed, rel_s, &parts, max_page_bytes)? {
+                        return Ok(open);
+                    }
+                }
+            }
+        }
+        return Err(MongrelKVError::Security(format!("path '{path_str}' escapes or is not found inside allowed_dirs")));
+    }
+
+    let parts = validate_confined_relative_components(path_str, path_str)?;
+    for allowed in allowed_dirs {
+        if let Some(open) = open_bundle_in_root_pinned(allowed, path_str, &parts, max_page_bytes)? {
+            return Ok(open);
+        }
+    }
+    Err(MongrelKVError::Security(format!("path '{path_str}' not found inside allowed_dirs")))
+}
+
+/// Closing TOCTOU check executed immediately before returning or committing a cached
+/// fast-path result: verifies `fstat(fd)` on every retained open descriptor (parent dir,
+/// page, optional manifest and raw sidecars) AND performs a fresh confined re-stat of
+/// the bundle path to detect path replacements, symlink swaps, sidecar additions/removals,
+/// or parent directory renames.
+#[cfg(unix)]
+pub(crate) fn verify_open_bundle_unchanged(
+    open: &OpenConfinedBundle,
+    max_page_bytes: usize,
+) -> Result<bool, MongrelKVError> {
+    let (p_dev, p_ino) = fstat_dirfd(&open.parent_fd)?;
+    if p_dev != open.stat_identity.parent_dev || p_ino != open.stat_identity.parent_ino {
+        return Ok(false);
+    }
+    if fstat_regular_file(&open.page_file, max_page_bytes, &open.leaf)? != open.stat_identity.page {
+        return Ok(false);
+    }
+    if let (Some(f), Some(expected)) = (&open.manifest_file, open.stat_identity.manifest)
+        && fstat_regular_file(f, MAX_MANIFEST_BYTES, "manifest")? != expected
+    {
+        return Ok(false);
+    }
+    if let (Some(f), Some(expected)) = (&open.raw_file, open.stat_identity.raw)
+        && fstat_regular_file(f, max_page_bytes, "raw")? != expected
+    {
+        return Ok(false);
+    }
+    let closing =
+        open_and_stat_confined_bundle(&open.rel_page_path, std::slice::from_ref(&open.allowed_root), max_page_bytes)?;
+    Ok(closing.stat_identity == open.stat_identity)
+}
+
+#[cfg(unix)]
+fn read_open_file_verified(
+    file: &mut fs::File,
+    expected_id: &FileStatIdentity,
+    max_bytes: usize,
+    label: &str,
+) -> Result<Vec<u8>, MongrelKVError> {
+    if expected_id.size > max_bytes as u64 {
+        return Err(MongrelKVError::Security(format!(
+            "file '{label}' size {} exceeds max_bytes={max_bytes}",
+            expected_id.size
+        )));
+    }
+    let pre_id = fstat_regular_file(file, max_bytes, label)?;
+    if pre_id != *expected_id {
+        return Err(MongrelKVError::Security(format!("confined file '{label}' changed before read (TOCTOU)")));
+    }
+    let cap = usize::try_from(expected_id.size).unwrap_or(max_bytes).min(max_bytes);
+    let mut buf = Vec::with_capacity(cap);
+    let limit = (max_bytes as u64).saturating_add(1);
+    file.by_ref()
+        .take(limit)
+        .read_to_end(&mut buf)
+        .map_err(|err| MongrelKVError::Security(format!("I/O error reading '{label}': {err}")))?;
+    if buf.len() > max_bytes {
+        return Err(MongrelKVError::Security(format!("file '{label}' exceeded max_bytes={max_bytes} while reading")));
+    }
+    let post_id = fstat_regular_file(file, max_bytes, label)?;
+    if post_id != *expected_id || (buf.len() as u64) != expected_id.size {
+        return Err(MongrelKVError::Security(format!(
+            "confined file '{label}' changed concurrently during read (TOCTOU)"
+        )));
+    }
+    Ok(buf)
+}
+
+#[cfg(unix)]
+fn read_open_page_file_format_bounded_verified(
+    file: &mut fs::File,
+    expected_id: &FileStatIdentity,
+    mkkv_max_bytes: usize,
+    hybrid_max_bytes: usize,
+    label: &str,
+) -> Result<(Vec<u8>, usize), MongrelKVError> {
+    let max_open = mkkv_max_bytes.max(hybrid_max_bytes);
+    let pre_id = fstat_regular_file(file, max_open, label)?;
+    if pre_id != *expected_id {
+        return Err(MongrelKVError::Security(format!("confined file '{label}' changed before read (TOCTOU)")));
+    }
+    if mkkv_max_bytes == hybrid_max_bytes {
+        let bytes = read_open_file_verified(file, expected_id, mkkv_max_bytes, label)?;
+        return Ok((bytes, mkkv_max_bytes));
+    }
+    let mut magic = [0u8; 4];
+    let mut read = 0usize;
+    while read < magic.len() {
+        let n = file
+            .read(&mut magic[read..])
+            .map_err(|err| MongrelKVError::Security(format!("I/O error reading '{label}': {err}")))?;
+        if n == 0 {
+            break;
+        }
+        read += n;
+    }
+    let fmt = PageFormat::detect(&magic[..read])?;
+    let max_bytes = match fmt {
+        PageFormat::Mkkv => mkkv_max_bytes,
+        PageFormat::Mhsp | PageFormat::Chsp => hybrid_max_bytes,
+    };
+    if expected_id.size > max_bytes as u64 {
+        return Err(MongrelKVError::Security(format!(
+            "file '{label}' size {} exceeds max_bytes={max_bytes}",
+            expected_id.size
+        )));
+    }
+    if read > max_bytes {
+        return Err(MongrelKVError::Security(format!("file '{label}' exceeded max_bytes={max_bytes} while reading")));
+    }
+    let remaining_limit = ((max_bytes - read) as u64).saturating_add(1);
+    let mut buf = Vec::with_capacity(usize::try_from(expected_id.size).unwrap_or(max_bytes).min(max_bytes));
+    buf.extend_from_slice(&magic[..read]);
+    file.by_ref()
+        .take(remaining_limit)
+        .read_to_end(&mut buf)
+        .map_err(|err| MongrelKVError::Security(format!("I/O error reading '{label}': {err}")))?;
+    if buf.len() > max_bytes {
+        return Err(MongrelKVError::Security(format!("file '{label}' exceeded max_bytes={max_bytes} while reading")));
+    }
+    let post_id = fstat_regular_file(file, max_bytes, label)?;
+    if post_id != *expected_id || (buf.len() as u64) != expected_id.size {
+        return Err(MongrelKVError::Security(format!(
+            "confined file '{label}' changed concurrently during read (TOCTOU)"
+        )));
+    }
+    Ok((buf, max_bytes))
+}
+
+/// Reads page + sidecar bytes directly from the already-open descriptors in `open`
+/// (immune to path swap-and-restore TOCTOU), checks pre/post `fstat(fd)` + exact byte
+/// lengths on every descriptor, and runs a closing `verify_open_bundle_unchanged` check
+/// before advertising a cacheable `BundleStatIdentity` (guarded by `bundle_safe_to_cache`).
+#[cfg(unix)]
+pub(crate) fn read_open_confined_bundle_verified(
+    open: &mut OpenConfinedBundle,
+    mkkv_max_bytes: usize,
+    hybrid_max_bytes: usize,
+) -> Result<(ConfinedPageBundle, Option<BundleStatIdentity>), MongrelKVError> {
+    let (page_bytes, sidecar_max_bytes) = read_open_page_file_format_bounded_verified(
+        &mut open.page_file,
+        &open.stat_identity.page,
+        mkkv_max_bytes,
+        hybrid_max_bytes,
+        &open.leaf,
+    )?;
+    let manifest_json = match (&mut open.manifest_file, &open.stat_identity.manifest) {
+        (Some(f), Some(id)) => Some(read_open_file_verified(f, id, MAX_MANIFEST_BYTES, "manifest")?),
+        (None, None) => None,
+        _ => {
+            return Err(MongrelKVError::Security(format!("manifest descriptor state diverged for '{}'", open.leaf)));
+        },
+    };
+    let raw_bytes = match (&mut open.raw_file, &open.stat_identity.raw) {
+        (Some(f), Some(id)) => Some(read_open_file_verified(f, id, sidecar_max_bytes, "raw")?),
+        (None, None) => None,
+        _ => {
+            return Err(MongrelKVError::Security(format!("raw sidecar descriptor state diverged for '{}'", open.leaf)));
+        },
+    };
+    if !verify_open_bundle_unchanged(open, mkkv_max_bytes.max(hybrid_max_bytes))? {
+        return Err(MongrelKVError::Security(format!(
+            "confined bundle for '{}' changed concurrently during read (TOCTOU)",
+            open.leaf
+        )));
+    }
+    let stable_id = bundle_safe_to_cache(&open.stat_identity).then_some(open.stat_identity);
+    Ok((
+        ConfinedPageBundle {
+            page_bytes,
+            manifest_json,
+            raw_bytes,
+        },
+        stable_id,
+    ))
 }
 
 #[cfg(unix)]
@@ -1391,6 +1836,8 @@ fn verify_cached_page_inner(
 
 pub const DEFAULT_ADMISSION_CACHE_MAX_ENTRIES: usize = 16;
 pub const DEFAULT_ADMISSION_CACHE_MAX_BYTES: usize = 256 * 1024 * 1024;
+pub const DEFAULT_PATH_META_CACHE_MAX_ENTRIES: usize = 1024;
+pub const DEFAULT_PATH_META_CACHE_MAX_BYTES: usize = 16 * 1024 * 1024;
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 struct DigestCacheKey {
@@ -1407,6 +1854,507 @@ struct ImmutablePathCacheKey {
     allowed_dirs: Vec<PathBuf>,
     strict_bolt_geometry: bool,
     generation: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct PathMetaCacheKey {
+    resolved_path: String,
+    allowed_dirs: Vec<PathBuf>,
+    strict_bolt_geometry: bool,
+    policy_static_digest: String,
+    tenant_id: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+struct CachedPathMetaEntry {
+    stat_identity: BundleStatIdentity,
+    resolved_path: String,
+    rel_page_path: String,
+    canonical_path: Option<String>,
+    format: PageFormat,
+    n_tokens: u32,
+    page_wire_bytes: usize,
+    estimated_expanded_bytes: usize,
+    page_sha256: String,
+    page_crc32: u32,
+    manifest_sha256: Option<String>,
+    raw_sha256: Option<String>,
+    manifest: Option<MemoryPageManifest>,
+    /// Lightweight header-only MKKV descriptor (`k_data`/`v_data`/scales empty, zero payload bytes)
+    /// so `mongrelkv::verify_page_security` and `strict_bolt_geometry` run identically on warm hits.
+    mkkv_header: Option<MkkvPage>,
+    /// Lightweight 192-byte hybrid envelope for `MHSP` so `verify_page_security` re-verifies all
+    /// envelope fingerprints on warm hits.
+    hybrid_envelope: Option<HybridEnvelope>,
+    raw_sidecar_verified: bool,
+    resident_bytes: usize,
+}
+
+impl CachedPathMetaEntry {
+    fn digest_key(
+        &self,
+        strict_bolt_geometry: bool,
+    ) -> DigestCacheKey {
+        DigestCacheKey {
+            page_sha256: self.page_sha256.clone(),
+            page_crc32: self.page_crc32,
+            manifest_sha256: self.manifest_sha256.clone(),
+            raw_sha256: self.raw_sha256.clone(),
+            strict_bolt_geometry,
+        }
+    }
+}
+
+fn push_len_prefixed_bytes(
+    buf: &mut Vec<u8>,
+    bytes: &[u8],
+) {
+    buf.extend_from_slice(&(bytes.len() as u64).to_le_bytes());
+    buf.extend_from_slice(bytes);
+}
+
+/// Deterministic, length-prefixed SHA-256 over static policy knobs (including `sha256(hmac_key)`
+/// and active MKKV blob/decoded ceilings) so distinct or NUL-bearing configs never collide.
+pub(crate) fn compute_policy_static_digest(config: &MongrelKVConfig) -> Result<String, MongrelKVError> {
+    let pol = &config.security_policy;
+    let max_blob = resolve_max_mkkv_blob_bytes()?;
+    let max_decoded = resolve_max_mkkv_decoded_bytes()?;
+    let mut buf = Vec::with_capacity(256);
+    let push_opt_hex = |b: &mut Vec<u8>, s: Option<&str>| match s {
+        Some(v) => {
+            let norm = v.trim().to_ascii_lowercase();
+            b.push(1);
+            push_len_prefixed_bytes(b, norm.as_bytes());
+        },
+        None => b.push(0),
+    };
+    let push_opt_exact = |b: &mut Vec<u8>, s: Option<&str>| match s {
+        Some(v) => {
+            b.push(1);
+            push_len_prefixed_bytes(b, v.as_bytes());
+        },
+        None => b.push(0),
+    };
+    buf.extend_from_slice(&(max_blob as u64).to_le_bytes());
+    buf.extend_from_slice(&(max_decoded as u64).to_le_bytes());
+    match pol.expected_crc32 {
+        Some(c) => {
+            buf.push(1);
+            buf.extend_from_slice(&c.to_le_bytes());
+        },
+        None => buf.push(0),
+    }
+    push_opt_hex(&mut buf, pol.expected_sha256.as_deref());
+    push_opt_hex(&mut buf, pol.expected_system_prompt_sha256.as_deref());
+    push_opt_hex(&mut buf, pol.expected_base_fingerprint.as_deref());
+    buf.push(match pol.expected_is_oscar_rv_folded {
+        None => 0,
+        Some(false) => 1,
+        Some(true) => 2,
+    });
+    push_opt_exact(&mut buf, pol.expected_model_fingerprint.as_deref());
+    push_opt_exact(&mut buf, pol.expected_tokenizer_fingerprint.as_deref());
+    push_opt_exact(&mut buf, pol.expected_adapter_fingerprint.as_deref());
+    push_opt_hex(&mut buf, pol.expected_prefix_token_sha256.as_deref());
+    match pol.manifest_hmac_key.as_deref() {
+        Some(k) => {
+            let digest = sha256_hex(k);
+            buf.push(1);
+            push_len_prefixed_bytes(&mut buf, digest.as_bytes());
+        },
+        None => buf.push(0),
+    }
+    for flag in [
+        pol.require_manifest,
+        pol.require_system_prompt_sha256,
+        pol.require_base_fingerprint,
+        pol.require_checksum,
+        pol.require_complete_hybrid_contract,
+    ] {
+        buf.push(u8::from(flag));
+    }
+    match pol.expected_principal_scope {
+        Some((t, p)) => {
+            buf.push(1);
+            buf.extend_from_slice(&t.to_le_bytes());
+            buf.extend_from_slice(&p.to_le_bytes());
+        },
+        None => buf.push(0),
+    }
+    for opt_u64 in [pol.min_policy_generation, pol.min_transaction_generation] {
+        match opt_u64 {
+            Some(v) => {
+                buf.push(1);
+                buf.extend_from_slice(&v.to_le_bytes());
+            },
+            None => buf.push(0),
+        }
+    }
+    Ok(sha256_hex(&buf))
+}
+
+fn estimate_manifest_memory_bytes(m: &MemoryPageManifest) -> usize {
+    let mut total = std::mem::size_of::<MemoryPageManifest>()
+        .saturating_add(m.content_hash.capacity())
+        .saturating_add(m.source_byte_ranges.capacity().saturating_mul(std::mem::size_of::<(usize, usize)>()))
+        .saturating_add(m.tokenizer_fingerprint.capacity())
+        .saturating_add(m.token_ids.capacity().saturating_mul(std::mem::size_of::<u32>()))
+        .saturating_add(m.byte_token_map.capacity().saturating_mul(std::mem::size_of::<(usize, usize)>()))
+        .saturating_add(m.embedder_fingerprint.capacity())
+        .saturating_add(m.representation_kind.capacity())
+        .saturating_add(m.model_fingerprint.capacity())
+        .saturating_add(m.adapter_fingerprint.as_ref().map_or(0, String::capacity))
+        .saturating_add(m.layer_set.capacity().saturating_mul(std::mem::size_of::<u16>()))
+        .saturating_add(m.shape.capacity().saturating_mul(std::mem::size_of::<usize>()))
+        .saturating_add(m.dtype.capacity())
+        .saturating_add(m.quantization.capacity())
+        .saturating_add(m.position_contract.capacity())
+        .saturating_add(m.payload_reference.capacity())
+        .saturating_add(m.checksum.capacity())
+        .saturating_add(m.manifest_hmac_hex.as_ref().map_or(0, String::capacity))
+        .saturating_add(
+            m.ordered_revisions.capacity().saturating_mul(std::mem::size_of::<mongrelkv::OrderedRevision>()),
+        )
+        .saturating_add(m.prefix_token_sha256.as_ref().map_or(0, String::capacity))
+        .saturating_add(m.separator.as_ref().map_or(0, String::capacity))
+        .saturating_add(m.family.as_ref().map_or(0, String::capacity))
+        .saturating_add(m.question_sha256.as_ref().map_or(0, String::capacity))
+        .saturating_add(m.system_prompt_sha256.as_ref().map_or(0, String::capacity))
+        .saturating_add(m.chunk_spans.capacity().saturating_mul(std::mem::size_of::<mongrelkv::MongrelKvChunkSpan>()))
+        .saturating_add(m.rank0_chunk_id.as_ref().map_or(0, String::capacity))
+        .saturating_add(m.constituent_memory_ids.capacity().saturating_mul(std::mem::size_of::<i64>()));
+    for rev in &m.ordered_revisions {
+        total = total.saturating_add(rev.content_hash.capacity());
+    }
+    for span in &m.chunk_spans {
+        total = total.saturating_add(span.id.capacity());
+    }
+    if let Some(ref bfp) = m.base_fingerprint {
+        total = total
+            .saturating_add(std::mem::size_of_val(bfp))
+            .saturating_add(bfp.schema.as_ref().map_or(0, String::capacity))
+            .saturating_add(bfp.base_model_name_or_path.as_ref().map_or(0, String::capacity))
+            .saturating_add(bfp.vo_basis_sha256.as_ref().map_or(0, String::capacity))
+            .saturating_add(bfp.rotation_kind.as_ref().map_or(0, String::capacity))
+            .saturating_add(bfp.rotation_sha256.as_ref().map_or(0, String::capacity))
+            .saturating_add(
+                bfp.rotation_layers.as_ref().map_or(0, |v| v.capacity().saturating_mul(std::mem::size_of::<u32>())),
+            );
+    }
+    total
+}
+
+fn estimate_path_meta_key_bytes(key: &PathMetaCacheKey) -> usize {
+    let dirs_heap: usize = key.allowed_dirs.iter().map(|p| p.as_os_str().len()).fold(0usize, usize::saturating_add);
+    std::mem::size_of::<PathMetaCacheKey>()
+        .saturating_add(key.resolved_path.capacity())
+        .saturating_add(key.allowed_dirs.capacity().saturating_mul(std::mem::size_of::<PathBuf>()))
+        .saturating_add(dirs_heap)
+        .saturating_add(key.policy_static_digest.capacity())
+        .saturating_add(key.tenant_id.as_ref().map_or(0, String::capacity))
+}
+
+fn estimate_digest_key_bytes(key: &DigestCacheKey) -> usize {
+    std::mem::size_of::<DigestCacheKey>()
+        .saturating_add(key.page_sha256.capacity())
+        .saturating_add(key.manifest_sha256.as_ref().map_or(0, String::capacity))
+        .saturating_add(key.raw_sha256.as_ref().map_or(0, String::capacity))
+}
+
+fn estimate_immutable_key_bytes(key: &ImmutablePathCacheKey) -> usize {
+    let dirs_heap: usize = key.allowed_dirs.iter().map(|p| p.as_os_str().len()).fold(0usize, usize::saturating_add);
+    std::mem::size_of::<ImmutablePathCacheKey>()
+        .saturating_add(key.page_path.as_os_str().len())
+        .saturating_add(key.allowed_dirs.capacity().saturating_mul(std::mem::size_of::<PathBuf>()))
+        .saturating_add(dirs_heap)
+}
+
+fn estimate_path_meta_memory_bytes(entry: &CachedPathMetaEntry) -> usize {
+    let mut total = std::mem::size_of::<CachedPathMetaEntry>()
+        .saturating_add(entry.resolved_path.capacity())
+        .saturating_add(entry.rel_page_path.capacity())
+        .saturating_add(entry.canonical_path.as_ref().map_or(0, String::capacity))
+        .saturating_add(entry.page_sha256.capacity())
+        .saturating_add(entry.manifest_sha256.as_ref().map_or(0, String::capacity))
+        .saturating_add(entry.raw_sha256.as_ref().map_or(0, String::capacity));
+    if let Some(ref m) = entry.manifest {
+        total = total.saturating_add(estimate_manifest_memory_bytes(m));
+    }
+    if let Some(ref hdr) = entry.mkkv_header {
+        total = total
+            .saturating_add(std::mem::size_of::<MkkvPage>())
+            .saturating_add(hdr.layers.capacity().saturating_mul(std::mem::size_of::<MkkvLayer>()));
+    }
+    total
+}
+
+fn build_header_only_mkkv(page: &MkkvPage) -> MkkvPage {
+    MkkvPage {
+        scope: page.scope,
+        quant: page.quant,
+        group_size: page.group_size,
+        n_tokens: page.n_tokens,
+        n_kv_heads: page.n_kv_heads,
+        is_mixed_v2: page.is_mixed_v2,
+        layers: page
+            .layers
+            .iter()
+            .map(|l| MkkvLayer {
+                layer_id: l.layer_id,
+                head_dim: l.head_dim,
+                is_global: l.is_global,
+                quant: l.quant,
+                k_data: Vec::new(),
+                v_data: Vec::new(),
+                k_scales_f16: Vec::new(),
+                v_scales_f16: Vec::new(),
+            })
+            .collect(),
+    }
+}
+
+#[derive(Debug, Clone)]
+struct ValidatedCachedPathMeta {
+    format: PageFormat,
+    page_sha256: String,
+    isolation_salt: String,
+    pos_offset: u32,
+    captured_token_origin: u32,
+    n_tokens: u32,
+    rope_base: Option<f64>,
+    rope_dim: Option<usize>,
+    rope_style: RopeStyle,
+    swa_unpopulated_policy: SwaUnpopulatedPolicy,
+}
+
+/// Fail-closed per-request security verification on a lightweight stat-verified
+/// `CachedPathMetaEntry` (ZERO disk read, ZERO blob hash, ZERO payload decode).
+fn validate_cached_path_meta_for_request(
+    meta: &CachedPathMetaEntry,
+    request: &MongrelKVRequest,
+    config: &MongrelKVConfig,
+) -> Result<ValidatedCachedPathMeta, MongrelKVError> {
+    if meta.format == PageFormat::Mkkv {
+        let max_blob = resolve_max_mkkv_blob_bytes()?;
+        let max_decoded = resolve_max_mkkv_decoded_bytes()?;
+        if meta.page_wire_bytes > max_blob {
+            return Err(MongrelKVError::Validation(format!(
+                "MKKV blob length {} exceeds limit {max_blob}",
+                meta.page_wire_bytes
+            )));
+        }
+        if meta.estimated_expanded_bytes > max_decoded {
+            return Err(MongrelKVError::Validation(format!(
+                "MKKV expanded FP32 size {} exceeds limit {max_decoded}",
+                meta.estimated_expanded_bytes
+            )));
+        }
+    }
+
+    let effective_policy = build_effective_policy(&config.security_policy, request)?;
+    if let Some(exp_crc) = effective_policy.expected_crc32
+        && meta.page_crc32 != exp_crc
+    {
+        return Err(MongrelKVError::Security(format!(
+            "page CRC32 mismatch: actual 0x{:08x} != expected 0x{exp_crc:08x}",
+            meta.page_crc32
+        )));
+    }
+    if let Some(ref exp_sha) = effective_policy.expected_sha256
+        && !eq_hex_ascii_ci(&meta.page_sha256, exp_sha)
+    {
+        return Err(MongrelKVError::Security("page SHA-256 digest mismatch".to_string()));
+    }
+
+    let mut policy_for_remaining = effective_policy.clone();
+    policy_for_remaining.expected_crc32 = None;
+    policy_for_remaining.expected_sha256 = None;
+    let mut manifest_for_remaining = meta.manifest.clone();
+
+    if let Some(ref m) = meta.manifest {
+        let declares_raw_binding = !m.content_hash.is_empty() || !m.checksum.is_empty();
+        if declares_raw_binding && !meta.raw_sidecar_verified {
+            return Err(MongrelKVError::Security(
+                "cached manifest declares content_hash/checksum without verified .raw sidecar".to_string(),
+            ));
+        }
+        if meta.raw_sidecar_verified {
+            if let Some(ref key) = effective_policy.manifest_hmac_key {
+                m.verify_hmac(key)?;
+            }
+            let require_binding = effective_policy.require_checksum || effective_policy.manifest_hmac_key.is_some();
+            if require_binding {
+                if m.checksum.is_empty() || m.content_hash.is_empty() {
+                    return Err(MongrelKVError::Security(
+                        "authenticated / checksum-required manifest must bind non-empty content_hash and checksum to the page"
+                            .to_string(),
+                    ));
+                }
+                mongrelkv::security::parse_hex_32(&m.content_hash, "manifest.content_hash")?;
+                mongrelkv::security::parse_hex_32(&m.checksum, "manifest.checksum")?;
+            }
+            policy_for_remaining.manifest_hmac_key = None;
+            policy_for_remaining.require_checksum = false;
+            if let Some(ref mut cloned_m) = manifest_for_remaining {
+                cloned_m.content_hash.clear();
+                cloned_m.checksum.clear();
+            }
+        }
+    }
+
+    if meta.manifest.is_some() && policy_for_remaining.current_unix_ts.is_none() {
+        let now_u64 = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_err(|err| MongrelKVError::Security(format!("system clock precedes UNIX_EPOCH: {err}")))?
+            .as_secs();
+        let now_i64 = i64::try_from(now_u64)
+            .map_err(|_| MongrelKVError::Security("system clock timestamp overflows i64".to_string()))?;
+        policy_for_remaining.current_unix_ts = Some(now_i64);
+    }
+
+    let manifest_origin = meta.manifest.as_ref().and_then(|m| m.captured_token_origin);
+    if let (Some(req_origin), Some(man_origin)) = (request.captured_token_origin, manifest_origin)
+        && req_origin != man_origin
+    {
+        return Err(MongrelKVError::Security(format!(
+            "request captured_token_origin ({req_origin}) disagrees with manifest captured_token_origin ({man_origin})"
+        )));
+    }
+    let captured_token_origin = request.captured_token_origin.or(manifest_origin).unwrap_or(0);
+    let effective_sys_prompt = request
+        .system_prompt_sha256
+        .as_deref()
+        .or_else(|| meta.manifest.as_ref().and_then(|m| m.system_prompt_sha256.as_deref()))
+        .or(effective_policy.expected_system_prompt_sha256.as_deref());
+    let effective_base_fp = request
+        .base_fingerprint
+        .as_deref()
+        .or_else(|| meta.manifest.as_ref().and_then(|m| m.base_fingerprint.as_ref()?.vo_basis_sha256.as_deref()))
+        .or(effective_policy.expected_base_fingerprint.as_deref());
+
+    let rope_base = request.rope_base.or(config.default_rope_base);
+    let rope_dim = request.rope_dim.or(config.default_rope_dim);
+    let rope_style = request.rope_style.unwrap_or(config.default_rope_style);
+
+    match meta.format {
+        PageFormat::Mkkv => {
+            let Some(ref page) = meta.mkkv_header else {
+                return Err(MongrelKVError::Security("cached MKKV path metadata missing header summary".to_string()));
+            };
+            if config.strict_bolt_geometry {
+                if page.scope.is_dynamic_layer_set() {
+                    return Err(MongrelKVError::Validation(format!(
+                        "MKKV scope_id {} ('{}') is incompatible with strict Bolt geometry",
+                        page.scope.to_wire_id(),
+                        page.scope.as_str()
+                    )));
+                }
+                if page.n_kv_heads != BOLT_KV_HEADS {
+                    return Err(MongrelKVError::Validation(format!(
+                        "MKKV n_kv_heads ({}) does not match Bolt E4B ({BOLT_KV_HEADS})",
+                        page.n_kv_heads
+                    )));
+                }
+                for layer in &page.layers {
+                    let exp_hd = if layer.is_global {
+                        BOLT_GLOBAL_HEAD_DIM
+                    } else {
+                        BOLT_LOCAL_HEAD_DIM
+                    };
+                    if layer.head_dim != exp_hd {
+                        return Err(MongrelKVError::Validation(format!(
+                            "MKKV layer {} head_dim ({}) does not match Bolt E4B ({exp_hd})",
+                            layer.layer_id, layer.head_dim
+                        )));
+                    }
+                }
+            }
+            verify_page_security(
+                &[],
+                &policy_for_remaining,
+                manifest_for_remaining.as_ref(),
+                None,
+                Some(page),
+                None,
+                request.system_prompt_sha256.as_deref(),
+                request.base_fingerprint.as_deref(),
+            )?;
+            let origin_tag;
+            let page_refs: Vec<&str> = if captured_token_origin != 0 {
+                origin_tag = format!("origin:{captured_token_origin}");
+                vec![meta.page_sha256.as_str(), origin_tag.as_str()]
+            } else {
+                vec![meta.page_sha256.as_str()]
+            };
+            let isolation_salt = try_compute_prefix_cache_isolation_salt(
+                request.tenant_id.as_deref().unwrap_or(""),
+                &page_refs,
+                effective_sys_prompt,
+                effective_base_fp,
+                request.pos_offset,
+            )?;
+            Ok(ValidatedCachedPathMeta {
+                format: meta.format,
+                page_sha256: meta.page_sha256.clone(),
+                isolation_salt,
+                pos_offset: request.pos_offset,
+                captured_token_origin,
+                n_tokens: meta.n_tokens,
+                rope_base,
+                rope_dim,
+                rope_style,
+                swa_unpopulated_policy: config.swa_unpopulated_policy,
+            })
+        },
+        PageFormat::Mhsp => {
+            let Some(ref env) = meta.hybrid_envelope else {
+                return Err(MongrelKVError::Security("cached MHSP path metadata missing envelope summary".to_string()));
+            };
+            verify_page_security(
+                &[],
+                &policy_for_remaining,
+                manifest_for_remaining.as_ref(),
+                None,
+                None,
+                Some(env),
+                request.system_prompt_sha256.as_deref(),
+                request.base_fingerprint.as_deref(),
+            )?;
+            if request.pos_offset != 0 {
+                return Err(MongrelKVError::Validation(format!(
+                    "MHSP recurrent state requires pos_offset == 0, got {}",
+                    request.pos_offset
+                )));
+            }
+            if captured_token_origin != 0 {
+                return Err(MongrelKVError::Validation(format!(
+                    "MHSP recurrent state requires captured_token_origin == 0, got {captured_token_origin}"
+                )));
+            }
+            let isolation_salt = try_compute_prefix_cache_isolation_salt(
+                request.tenant_id.as_deref().unwrap_or(""),
+                &[meta.page_sha256.as_str()],
+                effective_sys_prompt,
+                effective_base_fp,
+                0,
+            )?;
+            Ok(ValidatedCachedPathMeta {
+                format: meta.format,
+                page_sha256: meta.page_sha256.clone(),
+                isolation_salt,
+                pos_offset: 0,
+                captured_token_origin: 0,
+                n_tokens: meta.n_tokens,
+                rope_base,
+                rope_dim,
+                rope_style,
+                swa_unpopulated_policy: config.swa_unpopulated_policy,
+            })
+        },
+        PageFormat::Chsp => Err(MongrelKVError::UnsupportedArchitecture(
+            "CHSP Cascade 3 Mamba-2 pages are unsupported by uzu-engine".to_string(),
+        )),
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -1427,18 +2375,24 @@ pub struct AdmissionCacheStats {
     pub immutable_entries: usize,
     pub digest_bytes: usize,
     pub immutable_bytes: usize,
+    pub stat_path_hits: usize,
+    pub stat_path_misses: usize,
+    pub stat_path_stale_evictions: usize,
+    pub disk_reads: usize,
+    pub path_meta_entries: usize,
+    pub path_meta_bytes: usize,
 }
 
 #[derive(Debug)]
-struct BoundedLruTable<K> {
-    entries: HashMap<K, CachedAdmissionEntry>,
+struct BoundedLruTable<K, V> {
+    entries: HashMap<K, (V, usize)>,
     order: VecDeque<K>,
     total_bytes: usize,
     max_entries: usize,
     max_total_bytes: usize,
 }
 
-impl<K: Eq + std::hash::Hash + Clone> BoundedLruTable<K> {
+impl<K: Eq + std::hash::Hash + Clone, V: Clone> BoundedLruTable<K, V> {
     fn new(
         max_entries: usize,
         max_total_bytes: usize,
@@ -1455,8 +2409,8 @@ impl<K: Eq + std::hash::Hash + Clone> BoundedLruTable<K> {
     fn get_and_touch(
         &mut self,
         key: &K,
-    ) -> Option<CachedAdmissionEntry> {
-        let entry = self.entries.get(key).cloned()?;
+    ) -> Option<V> {
+        let entry = self.entries.get(key).map(|(v, _)| v.clone())?;
         if self.order.back() != Some(key) {
             self.order.retain(|k| k != key);
             self.order.push_back(key.clone());
@@ -1464,31 +2418,59 @@ impl<K: Eq + std::hash::Hash + Clone> BoundedLruTable<K> {
         Some(entry)
     }
 
+    fn remove(
+        &mut self,
+        key: &K,
+    ) -> Option<V> {
+        let (prev, prev_bytes) = self.entries.remove(key)?;
+        self.total_bytes = self.total_bytes.saturating_sub(prev_bytes);
+        self.order.retain(|k| k != key);
+        Some(prev)
+    }
+
     fn insert(
         &mut self,
         key: K,
-        entry: CachedAdmissionEntry,
+        entry: V,
+        resident_bytes: usize,
     ) {
-        if entry.resident_bytes > self.max_total_bytes {
-            return;
-        }
-        if let Some(prev) = self.entries.remove(&key) {
-            self.total_bytes = self.total_bytes.saturating_sub(prev.resident_bytes);
+        if let Some((_, prev_bytes)) = self.entries.remove(&key) {
+            self.total_bytes = self.total_bytes.saturating_sub(prev_bytes);
             self.order.retain(|k| k != &key);
         }
+        if resident_bytes > self.max_total_bytes {
+            return;
+        }
         while self.entries.len() >= self.max_entries
-            || self.total_bytes.saturating_add(entry.resident_bytes) > self.max_total_bytes
+            || self.total_bytes.saturating_add(resident_bytes) > self.max_total_bytes
         {
             let Some(oldest) = self.order.pop_front() else {
                 break;
             };
-            if let Some(removed) = self.entries.remove(&oldest) {
-                self.total_bytes = self.total_bytes.saturating_sub(removed.resident_bytes);
+            if let Some((_, removed_bytes)) = self.entries.remove(&oldest) {
+                self.total_bytes = self.total_bytes.saturating_sub(removed_bytes);
             }
         }
-        self.total_bytes = self.total_bytes.saturating_add(entry.resident_bytes);
-        self.entries.insert(key.clone(), entry);
+        self.total_bytes = self.total_bytes.saturating_add(resident_bytes);
+        self.entries.insert(key.clone(), (entry, resident_bytes));
         self.order.push_back(key);
+    }
+
+    fn retain<F>(
+        &mut self,
+        mut pred: F,
+    ) where
+        F: FnMut(&K, &V) -> bool,
+    {
+        let mut removed_keys = Vec::new();
+        for (k, (v, _)) in &self.entries {
+            if !pred(k, v) {
+                removed_keys.push(k.clone());
+            }
+        }
+        for k in removed_keys {
+            let _ = self.remove(&k);
+        }
     }
 
     fn clear(&mut self) {
@@ -1500,26 +2482,37 @@ impl<K: Eq + std::hash::Hash + Clone> BoundedLruTable<K> {
 
 #[derive(Debug)]
 struct AdmissionCacheInner {
-    digest_cache: BoundedLruTable<DigestCacheKey>,
-    immutable_cache: BoundedLruTable<ImmutablePathCacheKey>,
+    digest_cache: BoundedLruTable<DigestCacheKey, CachedAdmissionEntry>,
+    immutable_cache: BoundedLruTable<ImmutablePathCacheKey, CachedAdmissionEntry>,
+    path_meta_cache: BoundedLruTable<PathMetaCacheKey, CachedPathMetaEntry>,
     immutable_generation: u64,
+    path_meta_generation: u64,
     digest_hits: usize,
     digest_misses: usize,
     immutable_hits: usize,
     immutable_misses: usize,
+    stat_path_hits: usize,
+    stat_path_misses: usize,
+    stat_path_stale_evictions: usize,
+    disk_reads: usize,
 }
 
 /// Request-admission cache placed before session-lock acquisition.
 ///
-/// - **Default (`config.immutable_page_cache == false`, TOCTOU-safe):** reads
-///   page + sidecars via a single pinned `dirfd`, computes SHA-256/CRC32 digests,
-///   and caches decoded [`VerifiedMongrelKVPage`] objects keyed by full bundle
-///   digests so repeat hits skip binary decoding and MHSP recurrent FP32
-///   dequantization while detecting any on-disk overwrite immediately.
-/// - **Opt-in (`config.immutable_page_cache == true`):** caches by confined path
-///   before hitting disk while still re-verifying ALL per-request security,
-///   CRC32/SHA-256 pins, HMAC signatures, provenance, and `[valid_from_ts,
-///   valid_to_ts]` temporal windows on every request.
+/// - **Default (`!immutable_page_cache && !strict_disk_reverify`, TOCTOU-safe):**
+///   opens the confined bundle relative to a single pinned parent `dirfd`
+///   (`O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC`) and checks `fstat(fd)` identities
+///   (parent `dev`/`ino` + page and optional sidecar `dev`/`ino`/`size`/`mtime`/`ctime`)
+///   against the lightweight `path_meta_cache` before reading, hashing, or decoding any
+///   disk bytes. Every warm hit re-verifies per-request security constraints and performs
+///   a closing `fstat(fd)` + confined path re-check immediately before returning/committing.
+/// - **Strict (`strict_disk_reverify == true` or `UZU_MONGREL_KV_STRICT_DISK_REVERIFY=1` /
+///   `MONGRELKV_STRICT_DISK_REVERIFY=1`):** always reads and hashes the full confined
+///   bundle from disk, bypassing both `path_meta_cache` and `immutable_cache`.
+/// - **Opt-in (`immutable_page_cache == true` and `!strict_disk_reverify`):** caches by
+///   confined path before hitting disk while still re-verifying ALL per-request security,
+///   CRC32/SHA-256 pins, HMAC signatures, provenance, and `[valid_from_ts, valid_to_ts]`
+///   temporal windows on every request.
 #[derive(Debug)]
 pub struct MongrelKVAdmissionCache {
     inner: Mutex<AdmissionCacheInner>,
@@ -1540,15 +2533,35 @@ impl MongrelKVAdmissionCache {
         max_entries: usize,
         max_total_bytes: usize,
     ) -> Self {
+        Self::with_all_limits(
+            max_entries,
+            max_total_bytes,
+            DEFAULT_PATH_META_CACHE_MAX_ENTRIES,
+            DEFAULT_PATH_META_CACHE_MAX_BYTES,
+        )
+    }
+
+    pub fn with_all_limits(
+        digest_max_entries: usize,
+        digest_max_bytes: usize,
+        path_meta_max_entries: usize,
+        path_meta_max_bytes: usize,
+    ) -> Self {
         Self {
             inner: Mutex::new(AdmissionCacheInner {
-                digest_cache: BoundedLruTable::new(max_entries, max_total_bytes),
-                immutable_cache: BoundedLruTable::new(max_entries, max_total_bytes),
+                digest_cache: BoundedLruTable::new(digest_max_entries, digest_max_bytes),
+                immutable_cache: BoundedLruTable::new(digest_max_entries, digest_max_bytes),
+                path_meta_cache: BoundedLruTable::new(path_meta_max_entries, path_meta_max_bytes),
                 immutable_generation: 0,
+                path_meta_generation: 0,
                 digest_hits: 0,
                 digest_misses: 0,
                 immutable_hits: 0,
                 immutable_misses: 0,
+                stat_path_hits: 0,
+                stat_path_misses: 0,
+                stat_path_stale_evictions: 0,
+                disk_reads: 0,
             }),
         }
     }
@@ -1559,6 +2572,87 @@ impl MongrelKVAdmissionCache {
         let mut guard = self.inner.lock();
         guard.immutable_generation = guard.immutable_generation.wrapping_add(1);
         guard.immutable_cache.clear();
+    }
+
+    /// Drop all entries from the verified-page digest cache (preserving `path_meta_cache`
+    /// so stat-verified GPU hydrated-first fast-path hits remain active).
+    pub fn invalidate_digest_cache(&self) {
+        let mut guard = self.inner.lock();
+        guard.digest_cache.clear();
+    }
+
+    /// Drop all entries from the lightweight stat-verified path-metadata cache.
+    pub fn invalidate_path_meta_cache(&self) {
+        let mut guard = self.inner.lock();
+        guard.path_meta_generation = guard.path_meta_generation.wrapping_add(1);
+        guard.path_meta_cache.clear();
+    }
+
+    /// Drop all stat-verified path-metadata entries matching `path` (handling bidirectional
+    /// relative, absolute, and canonicalized path aliases across allowlisted roots).
+    pub fn invalidate_path_meta_for_path(
+        &self,
+        path: &Path,
+    ) {
+        let raw_s = path.to_string_lossy().into_owned();
+        let canon_s = fs::canonicalize(path).ok().map(|p| p.to_string_lossy().into_owned());
+        let mut guard = self.inner.lock();
+        guard.path_meta_generation = guard.path_meta_generation.wrapping_add(1);
+        guard.path_meta_cache.retain(|k, entry| {
+            let direct_match = entry.resolved_path == raw_s
+                || entry.rel_page_path == raw_s
+                || entry.canonical_path.as_deref() == Some(raw_s.as_str())
+                || canon_s.as_deref().is_some_and(|c| {
+                    entry.resolved_path == c
+                        || entry.canonical_path.as_deref() == Some(c)
+                        || fs::canonicalize(&entry.resolved_path).ok().is_some_and(|ec| ec.to_string_lossy() == c)
+                });
+            if direct_match {
+                return false;
+            }
+            for root in &k.allowed_dirs {
+                let joined_target = if path.is_relative() {
+                    root.join(path)
+                } else {
+                    path.to_path_buf()
+                };
+                if joined_target.to_string_lossy() == entry.resolved_path {
+                    return false;
+                }
+                if let Ok(rel) = path.strip_prefix(root)
+                    && rel.to_string_lossy() == entry.rel_page_path
+                {
+                    return false;
+                }
+                if let Ok(root_canon) = fs::canonicalize(root)
+                    && let Ok(rel) = path.strip_prefix(&root_canon)
+                    && rel.to_string_lossy() == entry.rel_page_path
+                {
+                    return false;
+                }
+            }
+            true
+        });
+    }
+
+    /// Drop all stat-verified path-metadata entries associated with `tenant_id`.
+    pub fn invalidate_path_meta_for_tenant(
+        &self,
+        tenant_id: &str,
+    ) {
+        let mut guard = self.inner.lock();
+        guard.path_meta_generation = guard.path_meta_generation.wrapping_add(1);
+        guard.path_meta_cache.retain(|k, _| k.tenant_id.as_deref() != Some(tenant_id));
+    }
+
+    /// Drop all entries from `digest_cache`, `immutable_cache`, and `path_meta_cache`.
+    pub fn invalidate_all_caches(&self) {
+        let mut guard = self.inner.lock();
+        guard.immutable_generation = guard.immutable_generation.wrapping_add(1);
+        guard.path_meta_generation = guard.path_meta_generation.wrapping_add(1);
+        guard.digest_cache.clear();
+        guard.immutable_cache.clear();
+        guard.path_meta_cache.clear();
     }
 
     pub fn stats(&self) -> AdmissionCacheStats {
@@ -1572,7 +2666,158 @@ impl MongrelKVAdmissionCache {
             immutable_entries: guard.immutable_cache.entries.len(),
             digest_bytes: guard.digest_cache.total_bytes,
             immutable_bytes: guard.immutable_cache.total_bytes,
+            stat_path_hits: guard.stat_path_hits,
+            stat_path_misses: guard.stat_path_misses,
+            stat_path_stale_evictions: guard.stat_path_stale_evictions,
+            disk_reads: guard.disk_reads,
+            path_meta_entries: guard.path_meta_cache.entries.len(),
+            path_meta_bytes: guard.path_meta_cache.total_bytes,
         }
+    }
+
+    fn lookup_digest_hit_only(
+        &self,
+        key: &DigestCacheKey,
+    ) -> Option<CachedAdmissionEntry> {
+        let mut guard = self.inner.lock();
+        let hit = guard.digest_cache.get_and_touch(key)?;
+        guard.digest_hits += 1;
+        Some(hit)
+    }
+
+    fn evict_stale_path_meta(
+        &self,
+        key: &PathMetaCacheKey,
+    ) {
+        let mut guard = self.inner.lock();
+        if guard.path_meta_cache.remove(key).is_some() {
+            guard.stat_path_stale_evictions += 1;
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn verify_and_populate_from_bundle(
+        &self,
+        bundle: ConfinedPageBundle,
+        request: &MongrelKVRequest,
+        config: &MongrelKVConfig,
+        imm_gen: Option<u64>,
+        path_meta_ctx: Option<(PathMetaCacheKey, u64, String, String, Option<String>, Option<BundleStatIdentity>)>,
+    ) -> Result<Arc<VerifiedMongrelKVPage>, MongrelKVError> {
+        let page_wire_bytes = bundle.page_bytes.len();
+        let page_crc32 = crc32_ieee(&bundle.page_bytes);
+        let page_sha256 = sha256_hex(&bundle.page_bytes);
+        let manifest_sha256 = bundle.manifest_json.as_deref().map(sha256_hex);
+        let raw_sha256 = bundle.raw_bytes.as_deref().map(sha256_hex);
+
+        let digest_key = DigestCacheKey {
+            page_sha256: page_sha256.clone(),
+            page_crc32,
+            manifest_sha256: manifest_sha256.clone(),
+            raw_sha256: raw_sha256.clone(),
+            strict_bolt_geometry: config.strict_bolt_geometry,
+        };
+
+        let digest_hit = {
+            let mut guard = self.inner.lock();
+            if let Some(hit) = guard.digest_cache.get_and_touch(&digest_key) {
+                guard.digest_hits += 1;
+                Some(hit)
+            } else {
+                guard.digest_misses += 1;
+                None
+            }
+        };
+
+        let (verified, entry, estimated_expanded_bytes) = if let Some(hit) = digest_hit {
+            let verified =
+                verify_cached_page_inner(&hit.verified, hit.crc32, hit.raw_sidecar_verified, request, config)?;
+            let summary = parse_page_metadata(&bundle.page_bytes, config.strict_bolt_geometry)?;
+            (verified, hit, summary.estimated_expanded_bytes)
+        } else {
+            // Fast metadata framing & expanded-ceiling rejection before allocating decoded tensors.
+            let summary = parse_page_metadata(&bundle.page_bytes, config.strict_bolt_geometry)?;
+            let manifest = match bundle.manifest_json {
+                Some(bytes) => Some(parse_manifest_json(&bytes)?),
+                None => None,
+            };
+            let effective_policy = build_effective_policy(&config.security_policy, request)?;
+            let raw_sidecar_present = bundle.raw_bytes.is_some();
+            let verified = Arc::new(verify_loaded_bytes_inner(
+                &bundle.page_bytes,
+                Some(page_crc32),
+                Some(page_sha256.clone()),
+                manifest,
+                bundle.raw_bytes.as_deref(),
+                request,
+                config,
+                &effective_policy,
+            )?);
+            let resident_bytes = estimate_verified_page_memory_bytes(&verified).max(page_wire_bytes);
+            let entry = CachedAdmissionEntry {
+                verified: Arc::clone(&verified),
+                crc32: page_crc32,
+                raw_sidecar_verified: raw_sidecar_present,
+                resident_bytes,
+            };
+            let mut guard = self.inner.lock();
+            let digest_bytes =
+                entry.resident_bytes.saturating_add(estimate_digest_key_bytes(&digest_key).saturating_mul(2));
+            guard.digest_cache.insert(digest_key, entry.clone(), digest_bytes);
+            (verified, entry, summary.estimated_expanded_bytes)
+        };
+
+        let mut guard = self.inner.lock();
+        if let Some(imm_generation) = imm_gen
+            && guard.immutable_generation == imm_generation
+        {
+            let imm_key = ImmutablePathCacheKey {
+                page_path: request.page_path.clone(),
+                allowed_dirs: config.allowed_page_dirs.clone(),
+                strict_bolt_geometry: config.strict_bolt_geometry,
+                generation: imm_generation,
+            };
+            let imm_bytes =
+                entry.resident_bytes.saturating_add(estimate_immutable_key_bytes(&imm_key).saturating_mul(2));
+            guard.immutable_cache.insert(imm_key, entry.clone(), imm_bytes);
+        }
+
+        if let Some((pm_key, pm_gen, resolved_path, rel_page_path, canonical_path, Some(stable_id))) = path_meta_ctx
+            && guard.path_meta_generation == pm_gen
+        {
+            let (mkkv_header, hybrid_envelope) = match &verified.payload {
+                VerifiedMongrelKVPayload::Mkkv(p) | VerifiedMongrelKVPayload::MkkvGenericGlobal(p) => {
+                    (Some(build_header_only_mkkv(p)), None)
+                },
+                VerifiedMongrelKVPayload::Mhsp(p) => (None, Some(p.envelope)),
+            };
+            let mut pm_entry = CachedPathMetaEntry {
+                stat_identity: stable_id,
+                resolved_path,
+                rel_page_path,
+                canonical_path,
+                format: verified.format,
+                n_tokens: verified.n_tokens,
+                page_wire_bytes,
+                estimated_expanded_bytes,
+                page_sha256,
+                page_crc32,
+                manifest_sha256,
+                raw_sha256,
+                manifest: verified.manifest.clone(),
+                mkkv_header,
+                hybrid_envelope,
+                raw_sidecar_verified: entry.raw_sidecar_verified,
+                resident_bytes: 0,
+            };
+            // Account for the entry plus BOTH copies of `PathMetaCacheKey` (HashMap + LRU VecDeque).
+            let pm_bytes = estimate_path_meta_memory_bytes(&pm_entry)
+                .saturating_add(estimate_path_meta_key_bytes(&pm_key).saturating_mul(2));
+            pm_entry.resident_bytes = pm_bytes;
+            guard.path_meta_cache.insert(pm_key, pm_entry, pm_bytes);
+        }
+
+        Ok(verified)
     }
 
     pub fn load_and_verify_page_cached(
@@ -1590,7 +2835,8 @@ impl MongrelKVAdmissionCache {
             return Err(MongrelKVError::Security("page_path contains embedded NUL byte".to_string()));
         }
 
-        let imm_gen = if config.immutable_page_cache {
+        let strict = config.effective_strict_disk_reverify();
+        let imm_gen = if !strict && config.immutable_page_cache {
             let mut guard = self.inner.lock();
             let imm_generation = guard.immutable_generation;
             let imm_key = ImmutablePathCacheKey {
@@ -1611,94 +2857,82 @@ impl MongrelKVAdmissionCache {
         };
 
         let mkkv_max_blob = resolve_max_mkkv_blob_bytes()?;
+
+        #[cfg(unix)]
+        if !strict && !config.immutable_page_cache {
+            let max_open_bytes = mkkv_max_blob.max(MAX_HYBRID_PAGE_BYTES);
+            let policy_static_digest = compute_policy_static_digest(config)?;
+            let mut open_bundle =
+                open_and_stat_confined_bundle(&request.page_path, &config.allowed_page_dirs, max_open_bytes)?;
+            let pm_key = PathMetaCacheKey {
+                resolved_path: open_bundle.resolved_path.clone(),
+                allowed_dirs: config.allowed_page_dirs.clone(),
+                strict_bolt_geometry: config.strict_bolt_geometry,
+                policy_static_digest,
+                tenant_id: request.tenant_id.clone(),
+            };
+
+            let (pm_gen, matched_meta) = {
+                let mut guard = self.inner.lock();
+                let pm_generation = guard.path_meta_generation;
+                if let Some(meta) = guard.path_meta_cache.get_and_touch(&pm_key) {
+                    if meta.stat_identity == open_bundle.stat_identity {
+                        guard.stat_path_hits += 1;
+                        (pm_generation, Some(meta))
+                    } else {
+                        guard.path_meta_cache.remove(&pm_key);
+                        guard.stat_path_stale_evictions += 1;
+                        guard.stat_path_misses += 1;
+                        (pm_generation, None)
+                    }
+                } else {
+                    guard.stat_path_misses += 1;
+                    (pm_generation, None)
+                }
+            };
+
+            if let Some(meta) = matched_meta {
+                let _validated = validate_cached_path_meta_for_request(&meta, request, config)?;
+                let digest_key = meta.digest_key(config.strict_bolt_geometry);
+                if let Some(hit) = self.lookup_digest_hit_only(&digest_key) {
+                    let verified =
+                        verify_cached_page_inner(&hit.verified, hit.crc32, hit.raw_sidecar_verified, request, config)?;
+                    if !verify_open_bundle_unchanged(&open_bundle, max_open_bytes)? {
+                        self.evict_stale_path_meta(&pm_key);
+                        return Err(MongrelKVError::Security(format!(
+                            "confined bundle for '{}' changed concurrently before return (TOCTOU)",
+                            open_bundle.leaf
+                        )));
+                    }
+                    return Ok(verified);
+                }
+            }
+
+            {
+                self.inner.lock().disk_reads += 1;
+            }
+            let (bundle, stable_id) =
+                read_open_confined_bundle_verified(&mut open_bundle, mkkv_max_blob, MAX_HYBRID_PAGE_BYTES)?;
+            let rel_page_path = open_bundle.rel_page_path.to_string_lossy().into_owned();
+            return self.verify_and_populate_from_bundle(
+                bundle,
+                request,
+                config,
+                None,
+                Some((pm_key, pm_gen, open_bundle.resolved_path, rel_page_path, open_bundle.canonical_path, stable_id)),
+            );
+        }
+
+        {
+            self.inner.lock().disk_reads += 1;
+        }
         let bundle = read_confined_page_bundle_format_bounded(
             &request.page_path,
             &config.allowed_page_dirs,
             mkkv_max_blob,
             MAX_HYBRID_PAGE_BYTES,
         )?;
-        let page_crc32 = crc32_ieee(&bundle.page_bytes);
-        let page_sha256 = sha256_hex(&bundle.page_bytes);
-        let manifest_sha256 = bundle.manifest_json.as_deref().map(sha256_hex);
-        let raw_sha256 = bundle.raw_bytes.as_deref().map(sha256_hex);
-
-        let digest_key = DigestCacheKey {
-            page_sha256: page_sha256.clone(),
-            page_crc32,
-            manifest_sha256,
-            raw_sha256,
-            strict_bolt_geometry: config.strict_bolt_geometry,
-        };
-
-        let digest_hit = {
-            let mut guard = self.inner.lock();
-            if let Some(hit) = guard.digest_cache.get_and_touch(&digest_key) {
-                guard.digest_hits += 1;
-                Some(hit)
-            } else {
-                guard.digest_misses += 1;
-                None
-            }
-        };
-
-        if let Some(hit) = digest_hit {
-            let verified =
-                verify_cached_page_inner(&hit.verified, hit.crc32, hit.raw_sidecar_verified, request, config)?;
-            if let Some(imm_generation) = imm_gen {
-                let mut guard = self.inner.lock();
-                if guard.immutable_generation == imm_generation {
-                    let imm_key = ImmutablePathCacheKey {
-                        page_path: request.page_path.clone(),
-                        allowed_dirs: config.allowed_page_dirs.clone(),
-                        strict_bolt_geometry: config.strict_bolt_geometry,
-                        generation: imm_generation,
-                    };
-                    guard.immutable_cache.insert(imm_key, hit);
-                }
-            }
-            return Ok(verified);
-        }
-
-        // Fast metadata framing & expanded-ceiling rejection before allocating decoded tensors.
-        let _summary = parse_page_metadata(&bundle.page_bytes, config.strict_bolt_geometry)?;
-        let manifest = match bundle.manifest_json {
-            Some(bytes) => Some(parse_manifest_json(&bytes)?),
-            None => None,
-        };
-        let effective_policy = build_effective_policy(&config.security_policy, request)?;
-        let raw_sidecar_present = bundle.raw_bytes.is_some();
-        let verified = Arc::new(verify_loaded_bytes_inner(
-            &bundle.page_bytes,
-            Some(page_crc32),
-            Some(page_sha256),
-            manifest,
-            bundle.raw_bytes.as_deref(),
-            request,
-            config,
-            &effective_policy,
-        )?);
-        let resident_bytes = estimate_verified_page_memory_bytes(&verified).max(bundle.page_bytes.len());
-        let entry = CachedAdmissionEntry {
-            verified: Arc::clone(&verified),
-            crc32: page_crc32,
-            raw_sidecar_verified: raw_sidecar_present,
-            resident_bytes,
-        };
-
-        let mut guard = self.inner.lock();
-        guard.digest_cache.insert(digest_key, entry.clone());
-        if let Some(imm_generation) = imm_gen
-            && guard.immutable_generation == imm_generation
-        {
-            let imm_key = ImmutablePathCacheKey {
-                page_path: request.page_path.clone(),
-                allowed_dirs: config.allowed_page_dirs.clone(),
-                strict_bolt_geometry: config.strict_bolt_geometry,
-                generation: imm_generation,
-            };
-            guard.immutable_cache.insert(imm_key, entry);
-        }
-        Ok(verified)
+        self.verify_and_populate_from_bundle(bundle, request, config, imm_gen, None)
     }
 }
 
@@ -2629,7 +3863,7 @@ fn fused_dequant_pack_hybrid_kv<T: PackElem>(
 }
 
 pub const DEFAULT_GPU_HYDRATED_CACHE_MAX_ENTRIES: usize = 16;
-pub const DEFAULT_GPU_HYDRATED_CACHE_MAX_BYTES: usize = 256 * 1024 * 1024;
+pub const DEFAULT_GPU_HYDRATED_CACHE_MAX_BYTES: usize = 2 * 1024 * 1024 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 struct PrepareKernelKey {
@@ -2641,6 +3875,7 @@ struct PrepareKernelKey {
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 struct HydratedGpuCacheKey {
+    format: PageFormat,
     isolation_salt: String,
     page_sha256: String,
     pos_offset: u32,
@@ -2649,31 +3884,159 @@ struct HydratedGpuCacheKey {
     rope_base_bits: Option<u64>,
     rope_dim: Option<usize>,
     rope_style_id: u8,
+    swa_unpopulated_policy_id: u8,
+    /// Deterministic digest over live transformer RoPE configuration (`dim`, `scale`, `axes`,
+    /// `inverse_frequencies_cpu`) whenever `delta_pos != 0`, preventing rotated-key aliasing
+    /// if a `MongrelKVModelCaches` instance is shared across distinct transformers.
+    model_rope_digest: Option<String>,
+}
+
+fn compute_transformer_rope_digest<B: Backend>(
+    transformer: &Transformer<B>,
+    delta_pos: i128,
+) -> Option<String> {
+    if delta_pos == 0 {
+        return None;
+    }
+    let layers = transformer.layers();
+    let mut buf = Vec::with_capacity(layers.len() * 64);
+    buf.extend_from_slice(&(layers.len() as u64).to_le_bytes());
+    for (idx, layer) in layers.iter().enumerate() {
+        buf.extend_from_slice(&(idx as u32).to_le_bytes());
+        if let Some(attention) = (layer.mixer.as_ref() as &dyn Any).downcast_ref::<Attention<B>>() {
+            buf.push(1);
+            buf.extend_from_slice(&attention.head_dim().to_le_bytes());
+            match attention.ring_capacity() {
+                Some(cap) => {
+                    buf.push(1);
+                    buf.extend_from_slice(&cap.to_le_bytes());
+                },
+                None => buf.push(0),
+            }
+            if let Some(rope) = attention.rope() {
+                buf.push(1);
+                buf.extend_from_slice(&rope.dim.to_le_bytes());
+                buf.extend_from_slice(&rope.scale.to_bits().to_le_bytes());
+                match rope.axes {
+                    RoPEAxes::Sequential => buf.push(0),
+                    RoPEAxes::ContiguousGrid {
+                        height_pairs,
+                        width_pairs,
+                        class_rows,
+                        position_offset,
+                    } => {
+                        buf.push(1);
+                        buf.extend_from_slice(&height_pairs.to_le_bytes());
+                        buf.extend_from_slice(&width_pairs.to_le_bytes());
+                        buf.extend_from_slice(&class_rows.to_le_bytes());
+                        buf.extend_from_slice(&position_offset.to_le_bytes());
+                    },
+                    RoPEAxes::InterleavedGrid {
+                        height_pairs,
+                        width_pairs,
+                    } => {
+                        buf.push(2);
+                        buf.extend_from_slice(&height_pairs.to_le_bytes());
+                        buf.extend_from_slice(&width_pairs.to_le_bytes());
+                    },
+                }
+                let inv_freqs = rope.inverse_frequencies_cpu();
+                buf.extend_from_slice(&(inv_freqs.len() as u64).to_le_bytes());
+                for &f in inv_freqs {
+                    buf.extend_from_slice(&f.to_bits().to_le_bytes());
+                }
+            } else {
+                buf.push(0);
+            }
+        } else {
+            buf.push(0);
+        }
+    }
+    Some(sha256_hex(&buf))
 }
 
 impl HydratedGpuCacheKey {
-    fn from_verified(verified: &VerifiedMongrelKVPage) -> Self {
-        let rope_style_id = match verified.rope_style {
+    #[allow(clippy::too_many_arguments)]
+    fn from_parts(
+        format: PageFormat,
+        isolation_salt: &str,
+        page_sha256: &str,
+        pos_offset: u32,
+        captured_token_origin: u32,
+        n_tokens: u32,
+        rope_base: Option<f64>,
+        rope_dim: Option<usize>,
+        rope_style: RopeStyle,
+        swa_unpopulated_policy: SwaUnpopulatedPolicy,
+        model_rope_digest: Option<String>,
+    ) -> Self {
+        let rope_style_id = match rope_style {
             RopeStyle::Gemma4Proportional => 0,
             RopeStyle::NeoX => 1,
             RopeStyle::Norm => 2,
         };
+        let swa_unpopulated_policy_id = match swa_unpopulated_policy {
+            SwaUnpopulatedPolicy::CompactSkip => 0,
+            SwaUnpopulatedPolicy::Reject => 1,
+        };
         Self {
-            isolation_salt: verified.isolation_salt.clone(),
-            page_sha256: verified.page_sha256.clone(),
-            pos_offset: verified.pos_offset,
-            captured_token_origin: verified.captured_token_origin,
-            n_tokens: verified.n_tokens,
-            rope_base_bits: verified.rope_base.map(f64::to_bits),
-            rope_dim: verified.rope_dim,
+            format,
+            isolation_salt: isolation_salt.to_string(),
+            page_sha256: page_sha256.to_string(),
+            pos_offset,
+            captured_token_origin,
+            n_tokens,
+            rope_base_bits: rope_base.map(f64::to_bits),
+            rope_dim,
             rope_style_id,
+            swa_unpopulated_policy_id,
+            model_rope_digest,
         }
+    }
+
+    fn from_verified(
+        verified: &VerifiedMongrelKVPage,
+        model_rope_digest: Option<String>,
+    ) -> Self {
+        Self::from_parts(
+            verified.format,
+            &verified.isolation_salt,
+            &verified.page_sha256,
+            verified.pos_offset,
+            verified.captured_token_origin,
+            verified.n_tokens,
+            verified.rope_base,
+            verified.rope_dim,
+            verified.rope_style,
+            verified.swa_unpopulated_policy,
+            model_rope_digest,
+        )
+    }
+
+    fn from_validated_meta(
+        meta: &ValidatedCachedPathMeta,
+        model_rope_digest: Option<String>,
+    ) -> Self {
+        Self::from_parts(
+            meta.format,
+            &meta.isolation_salt,
+            &meta.page_sha256,
+            meta.pos_offset,
+            meta.captured_token_origin,
+            meta.n_tokens,
+            meta.rope_base,
+            meta.rope_dim,
+            meta.rope_style,
+            meta.swa_unpopulated_policy,
+            model_rope_digest,
+        )
     }
 }
 
 struct CachedGpuAttentionLayer<B: Backend> {
     layer_id: u32,
     state_id: usize,
+    is_global: bool,
     layout: KVLayout,
     target_dtype: DataType,
     k_codes: B::GlobalGpuBuffer,
@@ -2685,6 +4048,7 @@ struct CachedGpuAttentionLayer<B: Backend> {
 struct CachedGpuDeltaNetLayer<B: Backend> {
     layer_id: u32,
     state_id: usize,
+    gdn_geometry: (u32, u32, u32, u32, u32, u32),
     conv_state: B::GlobalGpuBuffer,
     ssm_state: B::GlobalGpuBuffer,
 }
@@ -2706,6 +4070,7 @@ struct HydratedGpuCacheInner<B: Backend> {
     max_total_bytes: usize,
     hits: usize,
     misses: usize,
+    evictions: usize,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -2714,26 +4079,27 @@ pub struct MongrelKVModelCachesStats {
     pub prepare_kernel_entries: usize,
     pub gpu_cache_hits: usize,
     pub gpu_cache_misses: usize,
+    pub gpu_cache_evictions: usize,
     pub gpu_cache_entries: usize,
     pub gpu_cache_bytes: usize,
 }
 
 /// Per-model caches owned by [`LanguageModel`] to hoist passthrough
-/// `AttentionPrepareKernel` construction out of the 48–54L hydration loop and
+/// `AttentionPrepareKernel` construction out of the 48-54L hydration loop and
 /// reuse hydrated GPU KV/DeltaNet buffers across repeat requests via pure
 /// GPU-to-GPU copies (zero CPU re-dequantization or PCIe re-upload).
-pub(crate) struct MongrelKVModelCaches<B: Backend> {
+pub struct MongrelKVModelCaches<B: Backend> {
     prepare_kernels: Mutex<HashMap<PrepareKernelKey, Arc<<B::Kernels as Kernels<B>>::AttentionPrepareKernel>>>,
     prepare_kernel_builds: AtomicUsize,
     gpu_cache: Mutex<HydratedGpuCacheInner<B>>,
 }
 
 impl<B: Backend> MongrelKVModelCaches<B> {
-    pub(crate) fn new() -> Self {
+    pub fn new() -> Self {
         Self::with_gpu_limits(DEFAULT_GPU_HYDRATED_CACHE_MAX_ENTRIES, DEFAULT_GPU_HYDRATED_CACHE_MAX_BYTES)
     }
 
-    pub(crate) fn with_gpu_limits(
+    pub fn with_gpu_limits(
         max_entries: usize,
         max_total_bytes: usize,
     ) -> Self {
@@ -2748,12 +4114,12 @@ impl<B: Backend> MongrelKVModelCaches<B> {
                 max_total_bytes: max_total_bytes.max(1),
                 hits: 0,
                 misses: 0,
+                evictions: 0,
             }),
         }
     }
 
-    #[cfg(test)]
-    pub(crate) fn stats(&self) -> MongrelKVModelCachesStats {
+    pub fn stats(&self) -> MongrelKVModelCachesStats {
         let kernels = self.prepare_kernels.lock();
         let gpu = self.gpu_cache.lock();
         MongrelKVModelCachesStats {
@@ -2761,9 +4127,18 @@ impl<B: Backend> MongrelKVModelCaches<B> {
             prepare_kernel_entries: kernels.len(),
             gpu_cache_hits: gpu.hits,
             gpu_cache_misses: gpu.misses,
+            gpu_cache_evictions: gpu.evictions,
             gpu_cache_entries: gpu.entries.len(),
             gpu_cache_bytes: gpu.total_bytes,
         }
+    }
+
+    /// Clear all cached hydrated GPU KV/DeltaNet entries.
+    pub fn invalidate_gpu_cache(&self) {
+        let mut gpu = self.gpu_cache.lock();
+        gpu.entries.clear();
+        gpu.order.clear();
+        gpu.total_bytes = 0;
     }
 
     fn get_or_build_prepare_kernel(
@@ -2802,6 +4177,20 @@ impl<B: Backend> MongrelKVModelCaches<B> {
         }
     }
 
+    fn lookup_gpu_hit_only(
+        &self,
+        key: &HydratedGpuCacheKey,
+    ) -> Option<Arc<CachedGpuHydration<B>>> {
+        let mut guard = self.gpu_cache.lock();
+        let entry = guard.entries.get(key).cloned()?;
+        if guard.order.back() != Some(key) {
+            guard.order.retain(|k| k != key);
+            guard.order.push_back(key.clone());
+        }
+        guard.hits += 1;
+        Some(entry)
+    }
+
     fn max_gpu_cache_bytes(&self) -> usize {
         self.gpu_cache.lock().max_total_bytes
     }
@@ -2812,12 +4201,12 @@ impl<B: Backend> MongrelKVModelCaches<B> {
         entry: Arc<CachedGpuHydration<B>>,
     ) {
         let mut guard = self.gpu_cache.lock();
-        if entry.total_bytes > guard.max_total_bytes {
-            return;
-        }
         if let Some(prev) = guard.entries.remove(&key) {
             guard.total_bytes = guard.total_bytes.saturating_sub(prev.total_bytes);
             guard.order.retain(|k| k != &key);
+        }
+        if entry.total_bytes > guard.max_total_bytes {
+            return;
         }
         while guard.entries.len() >= guard.max_entries
             || guard.total_bytes.saturating_add(entry.total_bytes) > guard.max_total_bytes
@@ -2827,6 +4216,7 @@ impl<B: Backend> MongrelKVModelCaches<B> {
             };
             if let Some(removed) = guard.entries.remove(&oldest) {
                 guard.total_bytes = guard.total_bytes.saturating_sub(removed.total_bytes);
+                guard.evictions += 1;
             }
         }
         guard.total_bytes = guard.total_bytes.saturating_add(entry.total_bytes);
@@ -2963,6 +4353,7 @@ fn encode_passthrough_kv_hydrate_with_kernel<B: Backend>(
 struct StagedAttentionLayer {
     layer_id: u32,
     state_id: usize,
+    is_global: bool,
     num_kv_heads: u32,
     head_dim: u32,
     layout: KVLayout,
@@ -2972,6 +4363,7 @@ struct StagedAttentionLayer {
 struct StagedDeltaNetLayer {
     layer_id: u32,
     state_id: usize,
+    gdn_geometry: (u32, u32, u32, u32, u32, u32),
     conv_state_cd: Vec<f32>,
     ssm_state_nv_dv_dk: Vec<f32>,
 }
@@ -3048,11 +4440,14 @@ fn validate_transformer_common<B: Backend>(
     Ok(owned_map)
 }
 
-fn validate_delta_pos_rope<B: Backend>(
+#[allow(clippy::too_many_arguments)]
+fn validate_delta_pos_rope_params<B: Backend>(
     layer_id: u32,
     page_layer_is_global: bool,
     attention: &Attention<B>,
-    verified: &VerifiedMongrelKVPage,
+    rope_base: Option<f64>,
+    rope_dim_override: Option<usize>,
+    rope_style: RopeStyle,
     delta_pos: i128,
 ) -> Result<(), MongrelKVError> {
     if delta_pos == 0 {
@@ -3078,14 +4473,14 @@ fn validate_delta_pos_rope<B: Backend>(
             )));
         }
     }
-    if let Some(rope_base) = verified.rope_base {
-        let rope_dim = verified.rope_dim.or_else(|| attention.rope().map(|r| r.dim as usize)).unwrap_or(head_dim_usize);
+    if let Some(rope_base) = rope_base {
+        let rope_dim = rope_dim_override.or_else(|| attention.rope().map(|r| r.dim as usize)).unwrap_or(head_dim_usize);
         let _ = PartialRopeDeltaTable::new_with_options(
             delta_pos,
             head_dim_usize,
             rope_dim,
             rope_base,
-            verified.rope_style,
+            rope_style,
             1.0,
             None,
         )?;
@@ -3094,9 +4489,9 @@ fn validate_delta_pos_rope<B: Backend>(
             layer_id,
             head_dim_usize,
             rope.dim as usize,
-            verified.rope_dim,
+            rope_dim_override,
             rope.inverse_frequencies_cpu().len(),
-            verified.rope_style,
+            rope_style,
         )?;
     } else {
         return Err(MongrelKVError::Validation(format!(
@@ -3104,6 +4499,24 @@ fn validate_delta_pos_rope<B: Backend>(
         )));
     }
     Ok(())
+}
+
+fn validate_delta_pos_rope<B: Backend>(
+    layer_id: u32,
+    page_layer_is_global: bool,
+    attention: &Attention<B>,
+    verified: &VerifiedMongrelKVPage,
+    delta_pos: i128,
+) -> Result<(), MongrelKVError> {
+    validate_delta_pos_rope_params(
+        layer_id,
+        page_layer_is_global,
+        attention,
+        verified.rope_base,
+        verified.rope_dim,
+        verified.rope_style,
+        delta_pos,
+    )
 }
 
 /// Pure read-only validation of model/layer/geometry/context/RoPE compatibility
@@ -3771,6 +5184,7 @@ fn stage_mkkv_hydration<B: Backend>(
         Ok(StagedAttentionLayer {
             layer_id: job.layer_id,
             state_id: job.state_id,
+            is_global: job.page_layer.is_global,
             num_kv_heads: job.num_kv_heads,
             head_dim: job.head_dim,
             layout: job.layout,
@@ -4085,12 +5499,21 @@ fn stage_mhsp_hydration<B: Backend>(
         Ok(StagedAttentionLayer {
             layer_id: job.layer_id,
             state_id: job.state_id,
+            is_global: true,
             num_kv_heads: n_kv_heads,
             head_dim,
             layout: job.layout,
             packed_kv,
         })
     };
+    let gdn_geometry = (
+        page.header.gdn_nk,
+        page.header.gdn_nv,
+        page.header.gdn_dk,
+        page.header.gdn_dv,
+        page.header.gdn_dconv,
+        expected_gdn_c,
+    );
     let build_deltanet = |job: MhspDeltaNetJob<'_>| -> Result<StagedDeltaNetLayer, MongrelKVError> {
         let conv_state_cd = transpose_mhsp_conv_state(job.conv_taps_major, conv_taps, expected_gdn_c as usize)?;
         if std::mem::size_of_val(conv_state_cd.as_slice()) != job.expected_conv_bytes {
@@ -4109,6 +5532,7 @@ fn stage_mhsp_hydration<B: Backend>(
         Ok(StagedDeltaNetLayer {
             layer_id: job.layer_id,
             state_id: job.state_id,
+            gdn_geometry,
             conv_state_cd,
             ssm_state_nv_dv_dk: job.ssm_fp32.to_vec(),
         })
@@ -4248,23 +5672,41 @@ async fn scrub_partial_hydration_buffers<B: Backend>(
     let _ = scrub_cb.end_encoding().submit().wait_until_completed().await;
 }
 
+struct GpuHydrationMeta<'a> {
+    format: PageFormat,
+    page_sha256: &'a str,
+    isolation_salt: &'a str,
+    pos_offset: u32,
+    rope_base: Option<f64>,
+    rope_dim: Option<usize>,
+    rope_style: RopeStyle,
+    swa_unpopulated_policy: SwaUnpopulatedPolicy,
+}
+
 #[allow(clippy::too_many_arguments)]
-async fn try_hydrate_from_gpu_cache<B: Backend>(
+async fn try_hydrate_from_cached_gpu_entry<B, F>(
     transformer: &Transformer<B>,
     state: &mut TransformerState<B>,
     context: &B::Context,
     has_per_layer_embedding: bool,
     max_context_length: Option<u32>,
-    verified: &VerifiedMongrelKVPage,
+    meta: GpuHydrationMeta<'_>,
+    cached: Arc<CachedGpuHydration<B>>,
     caches: &MongrelKVModelCaches<B>,
-) -> Result<Option<MongrelKVHydrationReport>, MongrelKVError> {
-    let key = HydratedGpuCacheKey::from_verified(verified);
-    let Some(cached) = caches.lookup_gpu_hit(&key) else {
-        return Ok(None);
-    };
-
-    // Re-validate model compatibility read-only before touching state.
-    validate_verified_against_transformer(transformer, has_per_layer_embedding, max_context_length, verified)?;
+    pre_commit_verify: F,
+) -> Result<Option<MongrelKVHydrationReport>, MongrelKVError>
+where
+    B: Backend,
+    F: FnOnce() -> Result<(), MongrelKVError>,
+{
+    if meta.format == PageFormat::Mhsp && has_per_layer_embedding {
+        return Err(MongrelKVError::UnsupportedArchitecture(
+            "MHSP hydration is not supported on decoders with per-layer embeddings".to_string(),
+        ));
+    }
+    let pos_offset = meta.pos_offset;
+    let n_tokens = cached.n_tokens;
+    let owned_map = validate_transformer_layout(transformer, max_context_length, pos_offset, n_tokens)?;
     for (idx, stream_ops) in state.stream_ops().iter().enumerate() {
         if stream_ops.has_stateful_ops() {
             return Err(MongrelKVError::UnsupportedArchitecture(format!(
@@ -4273,8 +5715,6 @@ async fn try_hydrate_from_gpu_cache<B: Backend>(
         }
     }
 
-    let pos_offset = verified.pos_offset;
-    let n_tokens = cached.n_tokens;
     let final_context = pos_offset
         .checked_add(n_tokens)
         .ok_or_else(|| MongrelKVError::Validation("pos_offset + n_tokens overflow".to_string()))?;
@@ -4295,10 +5735,76 @@ async fn try_hydrate_from_gpu_cache<B: Backend>(
         });
     };
 
-    // Verify per-layer live cursors and GPU-to-GPU opaque block alignment.
+    if meta.swa_unpopulated_policy == SwaUnpopulatedPolicy::Reject && !cached.skipped_swa_layers.is_empty() {
+        let first_lid = cached.skipped_swa_layers[0].0;
+        return Err(MongrelKVError::GeometryMismatch(format!(
+            "SwaUnpopulatedPolicy::Reject forbids unpopulated SWA layer {first_lid}"
+        )));
+    }
+
+    // Verify complete model-layer coverage, geometry, context caps, live cursors, and
+    // GPU-to-GPU opaque block alignment before running any GPU copies.
     {
+        let layers = transformer.layers();
         let states = state.states();
+        let owned_count = owned_map.iter().filter(|s| s.is_some()).count();
+        let cached_count =
+            cached.attention_layers.len() + cached.skipped_swa_layers.len() + cached.deltanet_layers.len();
+        if owned_count != cached_count {
+            return Ok(None);
+        }
+        let mut seen_state_ids = BTreeSet::new();
+
         for layer in &cached.attention_layers {
+            let layer_idx = layer.layer_id as usize;
+            if layer_idx >= layers.len() || owned_map[layer_idx] != Some(layer.state_id) {
+                return Ok(None);
+            }
+            if !seen_state_ids.insert(layer.state_id) {
+                return Ok(None);
+            }
+            let Some(attention) = (layers[layer_idx].mixer.as_ref() as &dyn Any).downcast_ref::<Attention<B>>() else {
+                return Ok(None);
+            };
+            if attention.has_indexer() || attention.has_stacked() {
+                return Err(MongrelKVError::UnsupportedArchitecture(format!(
+                    "layer {} uses indexer or stacked KV convolutions unsupported for MongrelKV hydration",
+                    layer.layer_id
+                )));
+            }
+            if attention.ring_capacity().is_none() != layer.is_global
+                || attention.kv_layout() != layer.layout
+                || target_prepare_dtype(attention.data_type()) != layer.target_dtype
+                || attention.num_kv_heads() != Some(layer.layout.num_kv_heads)
+                || attention.head_dim() != layer.layout.head_dim
+            {
+                return Ok(None);
+            }
+            if let Some(rope) = attention.rope()
+                && final_context > rope.max_sequence_length
+            {
+                return Err(MongrelKVError::ContextLengthExceeded {
+                    required: final_context,
+                    limit: rope.max_sequence_length,
+                });
+            }
+            if let Some(cap) = attention.ring_capacity()
+                && final_context > cap
+            {
+                return Err(MongrelKVError::ContextLengthExceeded {
+                    required: final_context,
+                    limit: cap,
+                });
+            }
+            validate_delta_pos_rope_params(
+                layer.layer_id,
+                layer.is_global,
+                attention,
+                meta.rope_base,
+                meta.rope_dim,
+                meta.rope_style,
+                cached.delta_pos,
+            )?;
             let Some(attn_state) =
                 (states[layer.state_id].mixer.as_ref() as &dyn Any).downcast_ref::<AttentionState<B>>()
             else {
@@ -4333,7 +5839,38 @@ async fn try_hydrate_from_gpu_cache<B: Backend>(
                 }
             }
         }
-        for &(_, state_id) in &cached.skipped_swa_layers {
+        for &(layer_id, state_id) in &cached.skipped_swa_layers {
+            let layer_idx = layer_id as usize;
+            if layer_idx >= layers.len() || owned_map[layer_idx] != Some(state_id) {
+                return Ok(None);
+            }
+            if !seen_state_ids.insert(state_id) {
+                return Ok(None);
+            }
+            let Some(attention) = (layers[layer_idx].mixer.as_ref() as &dyn Any).downcast_ref::<Attention<B>>() else {
+                return Ok(None);
+            };
+            let Some(ring_cap) = attention.ring_capacity() else {
+                return Ok(None);
+            };
+            if attention.has_indexer() || attention.has_stacked() {
+                return Err(MongrelKVError::UnsupportedArchitecture(format!(
+                    "unpopulated SWA layer {layer_id} has indexer or stacked KV convolution state"
+                )));
+            }
+            if let Some(rope) = attention.rope()
+                && final_context > rope.max_sequence_length
+            {
+                return Err(MongrelKVError::ContextLengthExceeded {
+                    required: final_context,
+                    limit: rope.max_sequence_length,
+                });
+            }
+            if pos_offset > 0 && n_tokens < ring_cap {
+                return Err(MongrelKVError::Validation(format!(
+                    "unpopulated SWA layer {layer_id} with pos_offset={pos_offset} > 0 and n_tokens={n_tokens} < ring_capacity={ring_cap} cannot preserve exact sliding-window eviction distance"
+                )));
+            }
             let Some(attn_state) = (states[state_id].mixer.as_ref() as &dyn Any).downcast_ref::<AttentionState<B>>()
             else {
                 return Ok(None);
@@ -4342,6 +5879,8 @@ async fn try_hydrate_from_gpu_cache<B: Backend>(
             if cache.context_length() != pos_offset
                 || cache.rope_position() != pos_offset
                 || cache.unpopulated_prefix_len() != 0
+                || attn_state.has_indexer()
+                || attn_state.has_stacked_conv()
             {
                 return Err(MongrelKVError::PositionOffsetMismatch {
                     expected_pos_offset: pos_offset,
@@ -4350,6 +5889,27 @@ async fn try_hydrate_from_gpu_cache<B: Backend>(
             }
         }
         for layer in &cached.deltanet_layers {
+            let layer_idx = layer.layer_id as usize;
+            if layer_idx >= layers.len() || owned_map[layer_idx] != Some(layer.state_id) {
+                return Ok(None);
+            }
+            if !seen_state_ids.insert(layer.state_id) {
+                return Ok(None);
+            }
+            let Some(delta_net) = (layers[layer_idx].mixer.as_ref() as &dyn Any).downcast_ref::<DeltaNet<B>>() else {
+                return Ok(None);
+            };
+            let live_geom = (
+                delta_net.num_groups(),
+                delta_net.num_heads(),
+                delta_net.head_dim(),
+                delta_net.value_head_dim(),
+                delta_net.kernel_size(),
+                delta_net.conv_dim(),
+            );
+            if live_geom != layer.gdn_geometry {
+                return Ok(None);
+            }
             let Some(delta_state) =
                 (states[layer.state_id].mixer.as_ref() as &dyn Any).downcast_ref::<DeltaNetState<B>>()
             else {
@@ -4363,6 +5923,9 @@ async fn try_hydrate_from_gpu_cache<B: Backend>(
             }
         }
     }
+
+    // Closing TOCTOU check immediately before touching GPU buffers or committing state.
+    pre_commit_verify()?;
 
     let scrub_targets: Vec<ScrubAttnTarget> = cached
         .attention_layers
@@ -4501,9 +6064,9 @@ async fn try_hydrate_from_gpu_cache<B: Backend>(
     }
 
     Ok(Some(MongrelKVHydrationReport {
-        format: verified.format,
-        page_sha256: verified.page_sha256.clone(),
-        isolation_salt: verified.isolation_salt.clone(),
+        format: meta.format,
+        page_sha256: meta.page_sha256.to_string(),
+        isolation_salt: meta.isolation_salt.to_string(),
         pos_offset: write_offset,
         n_tokens: write_len,
         delta_pos: cached.delta_pos,
@@ -4519,6 +6082,7 @@ async fn commit_staged_hydration_inner<B: Backend>(
     staged: StagedHydration,
     verified: &VerifiedMongrelKVPage,
     caches: Option<&MongrelKVModelCaches<B>>,
+    model_rope_digest: Option<String>,
     #[cfg(test)] fail_after_encode_for_test: bool,
 ) -> Result<MongrelKVHydrationReport, MongrelKVError> {
     // Phase 2a: ensure sparse KV backing pages are mapped for all populated attention layers
@@ -4706,6 +6270,7 @@ async fn commit_staged_hydration_inner<B: Backend>(
                     cached_attn.push(CachedGpuAttentionLayer {
                         layer_id: layer.layer_id,
                         state_id: layer.state_id,
+                        is_global: layer.is_global,
                         layout: layer.layout,
                         target_dtype: layer.packed_kv.data_type(),
                         k_codes,
@@ -4734,6 +6299,7 @@ async fn commit_staged_hydration_inner<B: Backend>(
                         cached_dn.push(CachedGpuDeltaNetLayer {
                             layer_id: layer.layer_id,
                             state_id: layer.state_id,
+                            gdn_geometry: layer.gdn_geometry,
                             conv_state: conv_buf,
                             ssm_state: ssm_buf,
                         });
@@ -4745,7 +6311,7 @@ async fn commit_staged_hydration_inner<B: Backend>(
             }
             if fits {
                 pending_gpu_cache = Some((
-                    HydratedGpuCacheKey::from_verified(verified),
+                    HydratedGpuCacheKey::from_verified(verified, model_rope_digest),
                     CachedGpuHydration {
                         n_tokens: staged.page_n_tokens,
                         delta_pos: staged.delta_pos,
@@ -4847,7 +6413,7 @@ async fn commit_staged_hydration_inner<B: Backend>(
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn hydrate_verified_into_transformer_with_caches<B: Backend>(
+async fn hydrate_verified_into_transformer_with_caches_verified<B, F>(
     transformer: &Transformer<B>,
     state: &mut TransformerState<B>,
     context: &B::Context,
@@ -4855,27 +6421,58 @@ async fn hydrate_verified_into_transformer_with_caches<B: Backend>(
     max_context_length: Option<u32>,
     verified: &VerifiedMongrelKVPage,
     caches: Option<&MongrelKVModelCaches<B>>,
+    allow_gpu_cache_probe: bool,
+    pre_commit_verify: F,
     #[cfg(test)] fail_after_encode_for_test: bool,
-) -> Result<MongrelKVHydrationReport, MongrelKVError> {
+) -> Result<MongrelKVHydrationReport, MongrelKVError>
+where
+    B: Backend,
+    F: FnOnce() -> Result<(), MongrelKVError>,
+{
     #[cfg(test)]
-    let allow_gpu_hit = !fail_after_encode_for_test;
+    let allow_gpu_hit = allow_gpu_cache_probe && !fail_after_encode_for_test;
     #[cfg(not(test))]
-    let allow_gpu_hit = true;
+    let allow_gpu_hit = allow_gpu_cache_probe;
+
+    let delta_pos = i128::from(verified.pos_offset) - i128::from(verified.captured_token_origin);
+    let model_rope_digest = compute_transformer_rope_digest(transformer, delta_pos);
+    let mut pre_commit_opt = Some(pre_commit_verify);
 
     if allow_gpu_hit
         && let Some(model_caches) = caches
-        && let Some(report) = try_hydrate_from_gpu_cache(
+        && let Some(cached) =
+            model_caches.lookup_gpu_hit(&HydratedGpuCacheKey::from_verified(verified, model_rope_digest.clone()))
+    {
+        validate_verified_against_transformer(transformer, has_per_layer_embedding, max_context_length, verified)?;
+        if let Some(report) = try_hydrate_from_cached_gpu_entry(
             transformer,
             state,
             context,
             has_per_layer_embedding,
             max_context_length,
-            verified,
+            GpuHydrationMeta {
+                format: verified.format,
+                page_sha256: &verified.page_sha256,
+                isolation_salt: &verified.isolation_salt,
+                pos_offset: verified.pos_offset,
+                rope_base: verified.rope_base,
+                rope_dim: verified.rope_dim,
+                rope_style: verified.rope_style,
+                swa_unpopulated_policy: verified.swa_unpopulated_policy,
+            },
+            cached,
             model_caches,
+            || {
+                if let Some(f) = pre_commit_opt.take() {
+                    f()?;
+                }
+                Ok(())
+            },
         )
         .await?
-    {
-        return Ok(report);
+        {
+            return Ok(report);
+        }
     }
 
     let staged = match &verified.payload {
@@ -4886,14 +6483,229 @@ async fn hydrate_verified_into_transformer_with_caches<B: Backend>(
             stage_mhsp_hydration(transformer, state, has_per_layer_embedding, max_context_length, page)?
         },
     };
+    if let Some(f) = pre_commit_opt.take() {
+        f()?;
+    }
     commit_staged_hydration_inner(
         context,
         state,
         staged,
         verified,
         caches,
+        model_rope_digest,
         #[cfg(test)]
         fail_after_encode_for_test,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn hydrate_verified_into_transformer_with_caches<B: Backend>(
+    transformer: &Transformer<B>,
+    state: &mut TransformerState<B>,
+    context: &B::Context,
+    has_per_layer_embedding: bool,
+    max_context_length: Option<u32>,
+    verified: &VerifiedMongrelKVPage,
+    caches: Option<&MongrelKVModelCaches<B>>,
+    #[cfg(test)] fail_after_encode_for_test: bool,
+) -> Result<MongrelKVHydrationReport, MongrelKVError> {
+    hydrate_verified_into_transformer_with_caches_verified(
+        transformer,
+        state,
+        context,
+        has_per_layer_embedding,
+        max_context_length,
+        verified,
+        caches,
+        true,
+        || Ok(()),
+        #[cfg(test)]
+        fail_after_encode_for_test,
+    )
+    .await
+}
+
+/// TOCTOU-safe stat-verified hydrated-first fast path from disk directly into a
+/// [`TransformerState`].
+///
+/// Under default mode (`!config.immutable_page_cache && !config.effective_strict_disk_reverify()`):
+/// 1. Opens the confined bundle relative to a single pinned parent `dirfd`
+///    (`O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC`) and captures `fstat(fd)` identities
+///    (parent `dev`/`ino` + page and sibling sidecars) without reading payload bytes.
+/// 2. Looks up lightweight `path_meta` in `admission_cache` and verifies stat equality.
+/// 3. Re-verifies ALL per-request security constraints (CRC32/SHA-256 pins, HMAC,
+///    manifest temporal validity window, provenance, MKKV/MHSP ceilings, strict Bolt
+///    geometry, isolation salt).
+/// 4. Probes `model_caches` GPU hydrated cache FIRST (before `digest_cache` or disk read)
+///    and performs a closing `fstat(fd)` + confined path re-stat immediately before GPU
+///    copy and commit. Warm hits execute with ZERO disk reads, ZERO hashing, ZERO decode,
+///    and ZERO CPU dequantization, even after `admission_cache.invalidate_digest_cache()`.
+#[allow(clippy::too_many_arguments)]
+pub async fn hydrate_mongrelkv_from_path_with_caches<B: Backend>(
+    transformer: &Transformer<B>,
+    state: &mut TransformerState<B>,
+    context: &B::Context,
+    has_per_layer_embedding: bool,
+    max_context_length: Option<u32>,
+    request: &MongrelKVRequest,
+    config: &MongrelKVConfig,
+    admission_cache: &MongrelKVAdmissionCache,
+    model_caches: &MongrelKVModelCaches<B>,
+) -> Result<MongrelKVHydrationReport, MongrelKVError> {
+    if !config.is_enabled() {
+        return Err(MongrelKVError::Disabled);
+    }
+    if request.page_path.as_os_str().is_empty() {
+        return Err(MongrelKVError::Validation("page_path must not be empty".to_string()));
+    }
+    if request.page_path.to_string_lossy().contains('\0') {
+        return Err(MongrelKVError::Security("page_path contains embedded NUL byte".to_string()));
+    }
+
+    #[cfg(unix)]
+    if !config.effective_strict_disk_reverify() && !config.immutable_page_cache {
+        let mkkv_max_blob = resolve_max_mkkv_blob_bytes()?;
+        let max_open_bytes = mkkv_max_blob.max(MAX_HYBRID_PAGE_BYTES);
+        let policy_static_digest = compute_policy_static_digest(config)?;
+        let mut open_bundle =
+            open_and_stat_confined_bundle(&request.page_path, &config.allowed_page_dirs, max_open_bytes)?;
+        let pm_key = PathMetaCacheKey {
+            resolved_path: open_bundle.resolved_path.clone(),
+            allowed_dirs: config.allowed_page_dirs.clone(),
+            strict_bolt_geometry: config.strict_bolt_geometry,
+            policy_static_digest,
+            tenant_id: request.tenant_id.clone(),
+        };
+
+        let (pm_gen, matched_meta) = {
+            let mut guard = admission_cache.inner.lock();
+            let pm_generation = guard.path_meta_generation;
+            if let Some(meta) = guard.path_meta_cache.get_and_touch(&pm_key) {
+                if meta.stat_identity == open_bundle.stat_identity {
+                    guard.stat_path_hits += 1;
+                    (pm_generation, Some(meta))
+                } else {
+                    guard.path_meta_cache.remove(&pm_key);
+                    guard.stat_path_stale_evictions += 1;
+                    guard.stat_path_misses += 1;
+                    (pm_generation, None)
+                }
+            } else {
+                guard.stat_path_misses += 1;
+                (pm_generation, None)
+            }
+        };
+
+        if let Some(meta) = matched_meta {
+            let validated = validate_cached_path_meta_for_request(&meta, request, config)?;
+            let delta_pos = i128::from(validated.pos_offset) - i128::from(validated.captured_token_origin);
+            let model_rope_digest = compute_transformer_rope_digest(transformer, delta_pos);
+            let gpu_key = HydratedGpuCacheKey::from_validated_meta(&validated, model_rope_digest);
+            if let Some(cached_gpu) = model_caches.lookup_gpu_hit_only(&gpu_key)
+                && let Some(report) = try_hydrate_from_cached_gpu_entry(
+                    transformer,
+                    state,
+                    context,
+                    has_per_layer_embedding,
+                    max_context_length,
+                    GpuHydrationMeta {
+                        format: validated.format,
+                        page_sha256: &validated.page_sha256,
+                        isolation_salt: &validated.isolation_salt,
+                        pos_offset: validated.pos_offset,
+                        rope_base: validated.rope_base,
+                        rope_dim: validated.rope_dim,
+                        rope_style: validated.rope_style,
+                        swa_unpopulated_policy: validated.swa_unpopulated_policy,
+                    },
+                    cached_gpu,
+                    model_caches,
+                    || {
+                        if !verify_open_bundle_unchanged(&open_bundle, max_open_bytes)? {
+                            admission_cache.evict_stale_path_meta(&pm_key);
+                            return Err(MongrelKVError::Security(format!(
+                                "confined bundle for '{}' changed concurrently before hydration commit (TOCTOU)",
+                                open_bundle.leaf
+                            )));
+                        }
+                        Ok(())
+                    },
+                )
+                .await?
+            {
+                return Ok(report);
+            }
+
+            let digest_key = meta.digest_key(config.strict_bolt_geometry);
+            if let Some(hit) = admission_cache.lookup_digest_hit_only(&digest_key) {
+                let verified =
+                    verify_cached_page_inner(&hit.verified, hit.crc32, hit.raw_sidecar_verified, request, config)?;
+                return hydrate_verified_into_transformer_with_caches_verified(
+                    transformer,
+                    state,
+                    context,
+                    has_per_layer_embedding,
+                    max_context_length,
+                    &verified,
+                    Some(model_caches),
+                    false,
+                    || {
+                        if !verify_open_bundle_unchanged(&open_bundle, max_open_bytes)? {
+                            admission_cache.evict_stale_path_meta(&pm_key);
+                            return Err(MongrelKVError::Security(format!(
+                                "confined bundle for '{}' changed concurrently before hydration commit (TOCTOU)",
+                                open_bundle.leaf
+                            )));
+                        }
+                        Ok(())
+                    },
+                    #[cfg(test)]
+                    false,
+                )
+                .await;
+            }
+        }
+
+        // Cold/stale/evicted read directly from the already-open confined descriptors.
+        {
+            admission_cache.inner.lock().disk_reads += 1;
+        }
+        let (bundle, stable_id) =
+            read_open_confined_bundle_verified(&mut open_bundle, mkkv_max_blob, MAX_HYBRID_PAGE_BYTES)?;
+        let rel_page_path = open_bundle.rel_page_path.to_string_lossy().into_owned();
+        let verified = admission_cache.verify_and_populate_from_bundle(
+            bundle,
+            request,
+            config,
+            None,
+            Some((pm_key, pm_gen, open_bundle.resolved_path, rel_page_path, open_bundle.canonical_path, stable_id)),
+        )?;
+        return hydrate_verified_into_transformer_with_caches(
+            transformer,
+            state,
+            context,
+            has_per_layer_embedding,
+            max_context_length,
+            &verified,
+            Some(model_caches),
+            #[cfg(test)]
+            false,
+        )
+        .await;
+    }
+
+    let verified = admission_cache.load_and_verify_page_cached(request, config)?;
+    hydrate_verified_into_transformer_with_caches(
+        transformer,
+        state,
+        context,
+        has_per_layer_embedding,
+        max_context_length,
+        &verified,
+        Some(model_caches),
+        #[cfg(test)]
+        false,
     )
     .await
 }
@@ -5064,16 +6876,59 @@ impl<B: Backend> LanguageModel<B> {
         )
     }
 
+    /// Inspect this model's MongrelKV admission cache (stat-verified path metadata,
+    /// verified digest cache, and opt-in immutable cache).
+    pub fn mongrelkv_admission_cache(&self) -> &MongrelKVAdmissionCache {
+        &self.mongrelkv_admission_cache
+    }
+
+    /// Inspect this model's MongrelKV prepare-kernel and hydrated GPU buffer cache stats.
+    pub fn mongrelkv_model_caches_stats(&self) -> MongrelKVModelCachesStats {
+        self.mongrelkv_caches.stats()
+    }
+
+    /// Clear all MongrelKV admission and hydrated GPU caches owned by this model.
+    pub fn invalidate_mongrelkv_caches(&self) {
+        self.mongrelkv_admission_cache.invalidate_all_caches();
+        self.mongrelkv_caches.invalidate_gpu_cache();
+    }
+
     /// Load, cryptographically verify, and atomically hydrate a MongrelKV page
-    /// into `state`.
+    /// into `state` via the TOCTOU-safe stat-verified hydrated-first fast path.
     pub async fn hydrate_mongrelkv(
         &self,
         state: &mut LanguageModelState<B>,
         request: &MongrelKVRequest,
         config: &MongrelKVConfig,
     ) -> Result<MongrelKVHydrationReport, MongrelKVError> {
-        let verified = load_and_verify_page(request, config)?;
-        self.hydrate_verified_mongrelkv(state, &verified).await
+        self.hydrate_mongrelkv_from_path(state, request, config).await
+    }
+
+    /// Hydrate a disk-backed MongrelKV page into `state` via the TOCTOU-safe
+    /// stat-verified hydrated-first fast path (`openat(O_NOFOLLOW)` + `fstat(fd)` ->
+    /// `path_meta` -> per-request security re-verification -> GPU hydrated cache
+    /// BEFORE `digest_cache` or disk read -> closing re-stat immediately before commit).
+    pub async fn hydrate_mongrelkv_from_path(
+        &self,
+        state: &mut LanguageModelState<B>,
+        request: &MongrelKVRequest,
+        config: &MongrelKVConfig,
+    ) -> Result<MongrelKVHydrationReport, MongrelKVError> {
+        let max_context_length = state.max_context_length().or_else(|| self.max_context_length());
+        let report = hydrate_mongrelkv_from_path_with_caches(
+            self.decoder.transformer(),
+            state.transformer_state_mut(),
+            &self.engine.context,
+            self.decoder.has_per_layer_embedding(),
+            max_context_length,
+            request,
+            config,
+            &self.mongrelkv_admission_cache,
+            &self.mongrelkv_caches,
+        )
+        .await?;
+        state.mark_mongrelkv_hydrated(report.isolation_salt.clone(), report.n_tokens);
+        Ok(report)
     }
 
     /// Atomically hydrate an already-verified [`VerifiedMongrelKVPage`] into
