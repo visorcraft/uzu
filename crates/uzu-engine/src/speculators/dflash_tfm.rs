@@ -28,11 +28,12 @@ use crate::{
             common::{DraftEncodeError, DraftModel, DraftNewError, DraftOutput, DraftVariant},
             dflare::DFlare,
             dflash::DFlash,
+            tree_rounds::{EncodedTree, TreeRoundsShape},
         },
         embedding::Embedding,
         sampling::{PRng, Sampling, SamplingMethod},
         transformer::HiddenCapture,
-        weaver::{EncodedWeaverTree, Weaver, WeaverEncodeError, WeaverNewError, WeaverTreeShape},
+        weaver::{Weaver, WeaverEncodeError, WeaverNewError},
     },
     safetensors::{ParameterLoader, ParameterLoaderError},
     utils::file,
@@ -74,8 +75,8 @@ pub enum DFlashSpeculatorLoadError<B: Backend> {
     CandidateSelector(#[from] CandidateSelectorNewError<B>),
     #[error("confidence head error: {0}")]
     ConfidenceHead(#[from] ConfidenceHeadError<B>),
-    #[error("a confidence head needs a Weaver adapter")]
-    ConfidenceHeadWithoutWeaver,
+    #[error("a confidence head needs a Weaver or a candidate selector")]
+    ConfidenceHeadWithoutAdapter,
     #[error("candidate_pool_size must fit the vocabulary and be in 1..={max}, got {0}", max = CANDIDATES_MAX)]
     InvalidCandidatePoolSize(u32),
     #[error("tree shape error: {0}")]
@@ -114,6 +115,18 @@ pub enum DFlashTfmTreeConstructionMethod {
 
 fn default_prune_sigma() -> Option<f32> {
     Some(1.5)
+}
+
+/// The target samples argmax(l / T + G) = argmax(l + T G): the draft sees the noise scaled by T. A greedy target adds
+/// no noise.
+fn draft_noise_scale(sampling_method: &SamplingMethod) -> f32 {
+    match sampling_method {
+        SamplingMethod::Greedy => 0.0,
+        SamplingMethod::Stochastic {
+            temperature,
+            ..
+        } => temperature.unwrap_or(1.0),
+    }
 }
 
 #[derive(Serialize, Deserialize, PartialEq, Debug, Clone)]
@@ -176,6 +189,14 @@ impl<B: Backend> TreeAdapter<B> {
         match self {
             Self::Weaver(weaver) => weaver.candidate_pool_size(),
             Self::Selector(selector) => selector.candidate_pool_size(),
+        }
+    }
+
+    /// The deepest node's edges to the root.
+    fn max_depth(&self) -> u32 {
+        match self {
+            Self::Weaver(weaver) => weaver.max_depth(),
+            Self::Selector(selector) => selector.max_depth(),
         }
     }
 }
@@ -313,7 +334,6 @@ impl<B: Backend> DFlashTfmSpeculator<B> {
         let adapter = match config.adapter_config() {
             Some(AnyDraftAdapterConfig::WeaverConfig(weaver_config)) => {
                 let weaver = Weaver::new(
-                    draft_vocab_size,
                     weaver_config,
                     target_embedding.readout_input_hadamard_factors(),
                     &speculator_tree.subtree("adapter"),
@@ -326,6 +346,7 @@ impl<B: Backend> DFlashTfmSpeculator<B> {
                 let selector = CandidateSelector::new(
                     target_embedding.model_dim(),
                     target_embedding.vocab_size(),
+                    draft.block_size() - 1,
                     selector_config,
                     target_embedding.readout_input_hadamard_factors(),
                     &speculator_tree.subtree("adapter"),
@@ -349,17 +370,17 @@ impl<B: Backend> DFlashTfmSpeculator<B> {
             AnySpeculatorConfig::DFlareSpeculatorConfig(_) => None,
         };
         let confidence_head = match (confidence_head_config, &adapter) {
-            (Some(head_config), Some(TreeAdapter::Weaver(weaver))) => Some(
+            (Some(head_config), Some(adapter)) => Some(
                 ConfidenceHead::new(
                     head_config,
                     &speculator_tree.subtree("confidence_head"),
                     target_embedding,
-                    weaver.max_depth(),
+                    adapter.max_depth(),
                     &*context,
                 )
                 .await?,
             ),
-            (Some(_), _) => return Err(DFlashSpeculatorLoadError::ConfidenceHeadWithoutWeaver),
+            (Some(_), None) => return Err(DFlashSpeculatorLoadError::ConfidenceHeadWithoutAdapter),
             (None, _) => None,
         };
 
@@ -502,13 +523,13 @@ impl<B: Backend> DFlashTfmSpeculator<B> {
                 }
                 block_size
             },
-            // `max_depth` counts the root; the weaver's `max_depth` counts edges.
+            // `max_depth` counts the root; the adapter's `max_depth` counts edges.
             (
                 DFlashTfmTreeConstructionMethod::Weaver {
                     ..
                 },
-                Some(TreeAdapter::Weaver(weaver)),
-            ) => weaver.max_depth() + 1,
+                Some(adapter),
+            ) => adapter.max_depth() + 1,
             (method, _) => return Err(DFlashTreeError::MissingAdapter(method.clone())),
         };
         if !(2..=depth_limit).contains(&shape.max_tree_depth) {
@@ -586,14 +607,7 @@ impl<B: Backend> DFlashTfmSpeculator<B> {
             ..
         } = draft;
 
-        // The target samples argmax(l / T + G) = argmax(l + T G): the draft sees the noise scaled by T.
-        let temperature = match sampling_method {
-            SamplingMethod::Stochastic {
-                temperature: Some(temperature),
-                ..
-            } => *temperature,
-            _ => 1.0,
-        };
+        let noise_scale = draft_noise_scale(sampling_method);
         let depth_seeds = |count: u32| {
             (0..count).map(|depth| prng.derive(*root_position as u64 + depth as u64)).collect::<Box<[u64]>>()
         };
@@ -627,19 +641,13 @@ impl<B: Backend> DFlashTfmSpeculator<B> {
                 },
                 Some(TreeAdapter::Selector(selector)),
             ) => {
-                let noise_scale = match sampling_method {
-                    SamplingMethod::Greedy => 0.0,
-                    SamplingMethod::Stochastic {
-                        ..
-                    } => temperature / noise_sigma,
-                };
                 let packed_tree = selector.encode_tree(
                     &dflash_output.draft_hidden,
                     candidates.as_ref().expect("selector drafts are ranked"),
                     target_output_token,
                     &depth_seeds(shape.max_tree_depth - 1),
                     shape.tree_budget,
-                    noise_scale,
+                    noise_scale / noise_sigma,
                     command_buffer,
                 )?;
                 ProposalSource::Tree {
@@ -656,7 +664,7 @@ impl<B: Backend> DFlashTfmSpeculator<B> {
                     expand_width,
                     prune_sigma,
                 },
-                Some(TreeAdapter::Weaver(weaver)),
+                Some(adapter),
             ) => {
                 let (head, prune_sigma) = match sampling_method {
                     SamplingMethod::Greedy => (None, None),
@@ -667,32 +675,46 @@ impl<B: Backend> DFlashTfmSpeculator<B> {
                         None => (None, *prune_sigma),
                     },
                 };
-                let weaver_shape = WeaverTreeShape {
+                let rounds_shape = TreeRoundsShape {
                     tree_budget: shape.tree_budget,
                     max_depth: shape.max_tree_depth,
                     dflash_depth: *dflash_depth,
                     rounds: *rounds,
                     expand_per_round: *expand_per_round,
                     expand_width: *expand_width,
-                    noise_scale: temperature,
-                    prune_noise_scale: prune_sigma.map(|sigma| temperature / sigma),
+                    noise_scale,
+                    prune_noise_scale: prune_sigma.map(|sigma| noise_scale / sigma),
+                    vocab_size: target_embedding.vocab_size(),
                 };
-                let tree_slot_count = weaver_shape.slot_count();
-                let frontier_capacity = tree_slot_count * weaver_shape.expand_width;
-                let EncodedWeaverTree {
+                let tree_slot_count = rounds_shape.slot_count();
+                let frontier_capacity = tree_slot_count * rounds_shape.expand_width;
+                let candidates = candidates.as_ref().expect("rounds drafts are ranked");
+                let depth_seeds = depth_seeds(adapter.max_depth());
+                let EncodedTree {
                     packed_tree,
                     frontier,
-                } = weaver.encode_tree(
-                    target_output_norm,
-                    &dflash_output.draft_hidden,
-                    target_embedding,
-                    candidates.as_ref().expect("weaver drafts are ranked"),
-                    &depth_seeds(weaver.max_depth()),
-                    target_output_token,
-                    weaver_shape,
-                    head,
-                    command_buffer,
-                )?;
+                } = match adapter {
+                    TreeAdapter::Weaver(weaver) => weaver.encode_tree(
+                        target_output_norm,
+                        &dflash_output.draft_hidden,
+                        target_embedding,
+                        candidates,
+                        &depth_seeds,
+                        target_output_token,
+                        &rounds_shape,
+                        head,
+                        command_buffer,
+                    )?,
+                    TreeAdapter::Selector(selector) => selector.encode_rounds(
+                        &dflash_output.draft_hidden,
+                        candidates,
+                        target_output_token,
+                        &depth_seeds,
+                        &rounds_shape,
+                        head,
+                        command_buffer,
+                    )?,
+                };
                 ProposalSource::Tree {
                     packed_tree,
                     frontier: Some(frontier),
